@@ -1,0 +1,6 @@
+{
+  "name": "CleanDraft",
+  "description": "Zero-snooping offline PDF studio to merge, split, sign, redact, scrub metadata, and run on-device OCR.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
