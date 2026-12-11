@@ -1235,7 +1235,12 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                         isBusy = false,
                         busyMessage = "",
                         activeEditor = ActiveEditorScreen.Viewer(newId),
-                        lastPrivacyAudit = result.audit
+                        lastPrivacyAudit = result.audit,
+                        statusBannerMessage = if (password != null) {
+                            "Scrubbed copy saved — password protection preserved."
+                        } else {
+                            null
+                        }
                     )
                 }
             } catch (e: Exception) {
