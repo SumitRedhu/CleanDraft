@@ -311,92 +311,99 @@ fun CleanDraftApp(
         }
 
         if (activeEditor is ActiveEditorScreen.CameraScanner) {
-            CameraScanScreen(
-                onBeforeSystemPrompt = { viewModel.markSystemFlowActive() },
-                onAfterSystemPrompt = { viewModel.clearSystemFlowActive() },
-                onFallbackToGallery = {
-                    viewModel.closeEditor()
-                    launchSystemPicker {
-                        scanImagesLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    }
-                },
-                onPagesCaptured = { uris ->
-                    viewModel.closeEditor()
-                    viewModel.queueImagesForScanFilter(uris)
-                },
-                onCancel = { viewModel.closeEditor() }
-            )
+            saveableStateHolder.SaveableStateProvider(key = "editor_camera_scanner") {
+                CameraScanScreen(
+                    onBeforeSystemPrompt = { viewModel.markSystemFlowActive() },
+                    onAfterSystemPrompt = { viewModel.clearSystemFlowActive() },
+                    onFallbackToGallery = {
+                        viewModel.closeEditor()
+                        launchSystemPicker {
+                            scanImagesLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        }
+                    },
+                    onPagesCaptured = { uris ->
+                        viewModel.closeEditor()
+                        viewModel.queueImagesForScanFilter(uris)
+                    },
+                    onCancel = { viewModel.closeEditor() }
+                )
+            }
         } else if (activeEditor != null && editorDoc != null) {
-            when (activeEditor) {
-                is ActiveEditorScreen.Viewer -> DocumentViewerScreen(
-                    document = editorDoc,
-                    uiState = uiState,
-                    viewModel = viewModel,
-                    onBack = { viewModel.closeEditor() },
-                    onExportPdf = { doc ->
-                        viewModel.preparePdfExport(doc)
-                        launchSystemPicker {
-                            createPdfLauncher.launch("${doc.title}.pdf")
-                        }
-                    },
-                    onExportAndRemovePdf = { doc ->
-                        viewModel.preparePdfExportAndRemove(doc)
-                        launchSystemPicker {
-                            createPdfLauncher.launch("${doc.title}.pdf")
-                        }
-                    },
-                    onSharePdf = { doc ->
-                        viewModel.prepareAndSharePdf(doc) { intent ->
-                            launchShareChooser(intent, "Share ${doc.title}.pdf")
-                        }
-                    },
-                    onExportImagesSave = { doc, pageIndices, format, widthPx ->
-                        viewModel.prepareImageExport(doc, pageIndices, format, widthPx) { name, isZip, fmt ->
+            // Each editor owns its rememberSaveable state, so moving between tools
+            // or backing out to the viewer never discards in-progress work
+            // (redaction boxes, signature placements, split orders, ...).
+            saveableStateHolder.SaveableStateProvider(key = editorStateKey(activeEditor)) {
+                when (activeEditor) {
+                    is ActiveEditorScreen.Viewer -> DocumentViewerScreen(
+                        document = editorDoc,
+                        uiState = uiState,
+                        viewModel = viewModel,
+                        onBack = { viewModel.closeEditor() },
+                        onExportPdf = { doc ->
+                            viewModel.preparePdfExport(doc)
                             launchSystemPicker {
-                                when {
-                                    isZip -> createZipLauncher.launch(name)
-                                    fmt == ExportImageFormat.PNG -> createPngLauncher.launch(name)
-                                    else -> createJpgLauncher.launch(name)
+                                createPdfLauncher.launch("${doc.title}.pdf")
+                            }
+                        },
+                        onExportAndRemovePdf = { doc ->
+                            viewModel.preparePdfExportAndRemove(doc)
+                            launchSystemPicker {
+                                createPdfLauncher.launch("${doc.title}.pdf")
+                            }
+                        },
+                        onSharePdf = { doc ->
+                            viewModel.prepareAndSharePdf(doc) { intent ->
+                                launchShareChooser(intent, "Share ${doc.title}.pdf")
+                            }
+                        },
+                        onExportImagesSave = { doc, pageIndices, format, widthPx ->
+                            viewModel.prepareImageExport(doc, pageIndices, format, widthPx) { name, isZip, fmt ->
+                                launchSystemPicker {
+                                    when {
+                                        isZip -> createZipLauncher.launch(name)
+                                        fmt == ExportImageFormat.PNG -> createPngLauncher.launch(name)
+                                        else -> createJpgLauncher.launch(name)
+                                    }
                                 }
                             }
+                        },
+                        onExportImagesShare = { doc, pageIndices, format, widthPx ->
+                            viewModel.sharePdfAsImages(doc, pageIndices, format, widthPx) { intent ->
+                                launchShareChooser(intent, "Share clean images")
+                            }
                         }
-                    },
-                    onExportImagesShare = { doc, pageIndices, format, widthPx ->
-                        viewModel.sharePdfAsImages(doc, pageIndices, format, widthPx) { intent ->
-                            launchShareChooser(intent, "Share clean images")
-                        }
-                    }
-                )
-                is ActiveEditorScreen.SplitReorder -> SplitReorderScreen(
-                    document = editorDoc,
-                    viewModel = viewModel,
-                    onBack = { viewModel.openEditor(ActiveEditorScreen.Viewer(editorDoc.id)) }
-                )
-                is ActiveEditorScreen.SignDocument -> SignDocumentScreen(
-                    document = editorDoc,
-                    uiState = uiState,
-                    viewModel = viewModel,
-                    onBack = { viewModel.openEditor(ActiveEditorScreen.Viewer(editorDoc.id)) }
-                )
-                is ActiveEditorScreen.OcrExtract -> OcrExtractScreen(
-                    document = editorDoc,
-                    viewModel = viewModel,
-                    onExportText = { text, fileName ->
-                        viewModel.prepareTextExport(text)
-                        launchSystemPicker {
-                            createTextLauncher.launch(fileName)
-                        }
-                    },
-                    onBack = { viewModel.openEditor(ActiveEditorScreen.Viewer(editorDoc.id)) }
-                )
-                is ActiveEditorScreen.MarkupRedact -> MarkupRedactScreen(
-                    document = editorDoc,
-                    viewModel = viewModel,
-                    onBack = { viewModel.openEditor(ActiveEditorScreen.Viewer(editorDoc.id)) }
-                )
-                ActiveEditorScreen.CameraScanner -> Unit
+                    )
+                    is ActiveEditorScreen.SplitReorder -> SplitReorderScreen(
+                        document = editorDoc,
+                        viewModel = viewModel,
+                        onBack = { viewModel.openEditor(ActiveEditorScreen.Viewer(editorDoc.id)) }
+                    )
+                    is ActiveEditorScreen.SignDocument -> SignDocumentScreen(
+                        document = editorDoc,
+                        uiState = uiState,
+                        viewModel = viewModel,
+                        onBack = { viewModel.openEditor(ActiveEditorScreen.Viewer(editorDoc.id)) }
+                    )
+                    is ActiveEditorScreen.OcrExtract -> OcrExtractScreen(
+                        document = editorDoc,
+                        viewModel = viewModel,
+                        onExportText = { text, fileName ->
+                            viewModel.prepareTextExport(text)
+                            launchSystemPicker {
+                                createTextLauncher.launch(fileName)
+                            }
+                        },
+                        onBack = { viewModel.openEditor(ActiveEditorScreen.Viewer(editorDoc.id)) }
+                    )
+                    is ActiveEditorScreen.MarkupRedact -> MarkupRedactScreen(
+                        document = editorDoc,
+                        viewModel = viewModel,
+                        onBack = { viewModel.openEditor(ActiveEditorScreen.Viewer(editorDoc.id)) }
+                    )
+                    ActiveEditorScreen.CameraScanner -> Unit
+                }
             }
         } else {
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -481,77 +488,83 @@ fun CleanDraftApp(
                             label = "StudioTabTransition",
                             modifier = Modifier.weight(1f)
                         ) { tab ->
-                            when (tab) {
-                                StudioTab.FILES -> FilesScreen(
-                                    uiState = uiState,
-                                    viewModel = viewModel,
-                                    onImportPdfClick = {
-                                        launchSystemPicker {
-                                            importPdfLauncher.launch(arrayOf("application/pdf"))
-                                        }
-                                    },
-                                    onCameraScanClick = {
-                                        viewModel.openEditor(ActiveEditorScreen.CameraScanner)
-                                    },
-                                    onScanImagesClick = {
-                                        launchSystemPicker {
-                                            scanImagesLauncher.launch(
-                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                            )
-                                        }
-                                    },
-                                    onPhotoOcrClick = {
-                                        launchSystemPicker {
-                                            photoOcrLauncher.launch(
-                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                            )
-                                        }
-                                    },
-                                    onCleanPhotosClick = {
-                                        launchSystemPicker {
-                                            cleanPhotosLauncher.launch(
-                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                            )
-                                        }
-                                    }
-                                )
-                                StudioTab.MERGE -> MergeStudioScreen(
-                                    uiState = uiState,
-                                    viewModel = viewModel,
-                                    onImportToMergeClick = {
-                                        launchSystemPicker {
-                                            importMergeLauncher.launch(arrayOf("application/pdf"))
-                                        }
-                                    }
-                                )
-                                StudioTab.SIGNATURES -> SavedSignaturesScreen(
-                                    uiState = uiState,
-                                    viewModel = viewModel
-                                )
-                                StudioTab.PRIVACY -> PrivacyShieldScreen(
-                                    uiState = uiState,
-                                    viewModel = viewModel,
-                                    onExportWorkspaceManifest = {
-                                        viewModel.buildPortableWorkspaceManifestJson { json ->
-                                            viewModel.prepareTextExport(json)
+                            // Per-tab keys keep each tab's rememberSaveable state alive
+                            // while the user hops between Files, Merge, Signatures and
+                            // Privacy; without a key the drawing pad, search queries
+                            // and other transient state would reset on every switch.
+                            saveableStateHolder.SaveableStateProvider(key = "tab_${tab.name}") {
+                                when (tab) {
+                                    StudioTab.FILES -> FilesScreen(
+                                        uiState = uiState,
+                                        viewModel = viewModel,
+                                        onImportPdfClick = {
                                             launchSystemPicker {
-                                                createJsonLauncher.launch("CleanDraft_Local_Backup.json")
+                                                importPdfLauncher.launch(arrayOf("application/pdf"))
+                                            }
+                                        },
+                                        onCameraScanClick = {
+                                            viewModel.openEditor(ActiveEditorScreen.CameraScanner)
+                                        },
+                                        onScanImagesClick = {
+                                            launchSystemPicker {
+                                                scanImagesLauncher.launch(
+                                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                                )
+                                            }
+                                        },
+                                        onPhotoOcrClick = {
+                                            launchSystemPicker {
+                                                photoOcrLauncher.launch(
+                                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                                )
+                                            }
+                                        },
+                                        onCleanPhotosClick = {
+                                            launchSystemPicker {
+                                                cleanPhotosLauncher.launch(
+                                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                                )
                                             }
                                         }
-                                    },
-                                    onPickPhotosToScrub = {
-                                        launchSystemPicker {
-                                            cleanPhotosLauncher.launch(
-                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                            )
+                                    )
+                                    StudioTab.MERGE -> MergeStudioScreen(
+                                        uiState = uiState,
+                                        viewModel = viewModel,
+                                        onImportToMergeClick = {
+                                            launchSystemPicker {
+                                                importMergeLauncher.launch(arrayOf("application/pdf"))
+                                            }
                                         }
-                                    },
-                                    onPickFileForSha256 = {
-                                        launchSystemPicker {
-                                            sha256FileLauncher.launch(arrayOf("*/*"))
+                                    )
+                                    StudioTab.SIGNATURES -> SavedSignaturesScreen(
+                                        uiState = uiState,
+                                        viewModel = viewModel
+                                    )
+                                    StudioTab.PRIVACY -> PrivacyShieldScreen(
+                                        uiState = uiState,
+                                        viewModel = viewModel,
+                                        onExportWorkspaceManifest = {
+                                            viewModel.buildPortableWorkspaceManifestJson { json ->
+                                                viewModel.prepareTextExport(json)
+                                                launchSystemPicker {
+                                                    createJsonLauncher.launch("CleanDraft_Local_Backup.json")
+                                                }
+                                            }
+                                        },
+                                        onPickPhotosToScrub = {
+                                            launchSystemPicker {
+                                                cleanPhotosLauncher.launch(
+                                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                                )
+                                            }
+                                        },
+                                        onPickFileForSha256 = {
+                                            launchSystemPicker {
+                                                sha256FileLauncher.launch(arrayOf("*/*"))
+                                            }
                                         }
-                                    }
-                                )
+                                    )
+                                }
                             }
                         }
                     }
@@ -763,4 +776,18 @@ private fun tabIcon(tab: StudioTab, selected: Boolean) = when (tab) {
     StudioTab.MERGE -> if (selected) Icons.Rounded.CallMerge else Icons.Outlined.CallMerge
     StudioTab.SIGNATURES -> if (selected) Icons.Rounded.Draw else Icons.Outlined.Draw
     StudioTab.PRIVACY -> if (selected) Icons.Rounded.Shield else Icons.Outlined.Shield
+}
+
+/**
+ * Stable saveable-state key per editor destination. Editors keep their own
+ * rememberSaveable state, so switching tools or documents never discards
+ * in-progress work (redaction boxes, signature placements, split orders, ...).
+ */
+private fun editorStateKey(editor: ActiveEditorScreen): String = when (editor) {
+    is ActiveEditorScreen.Viewer -> "editor_viewer"
+    is ActiveEditorScreen.SplitReorder -> "editor_split_reorder"
+    is ActiveEditorScreen.SignDocument -> "editor_sign_document"
+    is ActiveEditorScreen.OcrExtract -> "editor_ocr_extract"
+    is ActiveEditorScreen.MarkupRedact -> "editor_markup_redact"
+    ActiveEditorScreen.CameraScanner -> "editor_camera_scanner"
 }
