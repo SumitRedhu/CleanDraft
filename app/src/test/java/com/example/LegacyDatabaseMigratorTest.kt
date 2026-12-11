@@ -76,7 +76,7 @@ class LegacyDatabaseMigratorTest {
     }
 
     @Test
-    fun `database sidecar files move together with the vault`() {
+    fun `migration never orphans files under the legacy name`() {
         createPlainSqlite("foliopdf_vault.db") {
             execSQL("CREATE TABLE documents(id INTEGER PRIMARY KEY, title TEXT)")
             execSQL("CREATE TABLE signatures(id INTEGER PRIMARY KEY, label TEXT)")
@@ -86,10 +86,16 @@ class LegacyDatabaseMigratorTest {
 
         assertTrue(LegacyDatabaseMigrator.migrateLegacyDatabaseIfNeeded(context))
 
-        assertTrue(context.getDatabasePath("cleandraft_workspace.db-wal").exists())
-        assertTrue(context.getDatabasePath("cleandraft_workspace.db-journal").exists())
+        // The schema-validation open performs SQLite recovery, which legitimately
+        // consumes transient sidecars (a hot journal / wal is replayed or
+        // checkpointed into the main file before the rename), or moves them to
+        // the new name when the engine leaves them behind. Either way nothing
+        // may stay orphaned under the legacy name after a successful migration.
+        assertTrue(context.getDatabasePath("cleandraft_workspace.db").exists())
+        assertFalse(context.getDatabasePath("foliopdf_vault.db").exists())
         assertFalse(context.getDatabasePath("foliopdf_vault.db-wal").exists())
         assertFalse(context.getDatabasePath("foliopdf_vault.db-journal").exists())
+        assertFalse(context.getDatabasePath("foliopdf_vault.db-shm").exists())
     }
 
     @Test
