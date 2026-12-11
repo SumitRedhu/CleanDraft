@@ -17,10 +17,13 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.cos.COSStream
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
+import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
@@ -298,8 +301,8 @@ class PdfProToolsEngine(private val context: Context) {
                 stripScriptsAndLinks = stripScriptsAndLinks,
                 password = password
             )
-            val after = inspectMetadata(destFile, password = null)
-            val entity = buildEntity(destFile, cleanTitle, DocumentStatus.IMPORTED)
+            val after = inspectMetadata(destFile, password)
+            val entity = buildEntity(destFile, cleanTitle, DocumentStatus.IMPORTED, password = password)
             ScrubWithAuditResult(
                 document = entity,
                 audit = PrivacyAuditSummary(
@@ -525,6 +528,16 @@ class PdfProToolsEngine(private val context: Context) {
                     page.cosObject.removeItem(COSName.AA)
                     runCatching { page.annotations = emptyList() }
                 }
+            }
+            if (!password.isNullOrEmpty()) {
+                // The scrub ran on a decrypted in-memory copy. Without re-applying
+                // the user's password the saved file would silently become an
+                // unprotected document (protect() resets isAllSecurityToBeRemoved,
+                // which is exactly what we want here).
+                doc.isAllSecurityToBeRemoved = false
+                doc.protect(
+                    StandardProtectionPolicy(password, password, AccessPermission())
+                )
             }
             doc.save(destFile)
         }
@@ -779,7 +792,7 @@ class PdfProToolsEngine(private val context: Context) {
                                 for (pageIdx in 0 until sourceDoc.numberOfPages) {
                                     val boxes = byPage[pageIdx]
                                     if (boxes == null) {
-                                        outDoc.importPage(sourceDoc.getPage(pageIdx))
+                                        importPagePreservingResources(outDoc, sourceDoc.getPage(pageIdx))
                                     } else if (pageIdx in blackoutPages) {
                                         if (pageIdx !in 0 until renderer.pageCount) {
                                             throw IllegalStateException("Page ${pageIdx + 1} could not be rendered for redaction.")
@@ -836,7 +849,7 @@ class PdfProToolsEngine(private val context: Context) {
                                         }
                                     } else {
                                         // Highlight-only page inside mixed document
-                                        val imported = outDoc.importPage(sourceDoc.getPage(pageIdx))
+                                        val imported = importPagePreservingResources(outDoc, sourceDoc.getPage(pageIdx))
                                         val transform = VisualPdfTransform.fromPage(imported)
                                         PDPageContentStream(
                                             outDoc,
@@ -1106,6 +1119,11 @@ class PdfProToolsEngine(private val context: Context) {
         val destFile = createUniqueWorkspaceFile(cleanTitle)
         val tempRecompressed = File(cacheTempDir, "cmp_${System.nanoTime()}.pdf")
         var recompressedCount = 0
+        // The same image XObject is frequently referenced from several pages'
+        // resource dictionaries; PDFBox resolves every reference to the same
+        // underlying COSStream, so the loop below can encounter one stream
+        // more than once. Count each distinct stream only once.
+        val countedImageStreams = mutableSetOf<COSStream>()
 
         try {
             loadPdf(inputFile, password).use { doc ->
@@ -1121,7 +1139,11 @@ class PdfProToolsEngine(private val context: Context) {
                             val bmp = runCatching { xObj.image }.getOrNull() ?: continue
                             var scaled: Bitmap? = null
                             try {
-                                if (bmp.hasAlpha()) continue
+                                // Bitmap.hasAlpha() is true for practically every
+                                // ARGB_8888 bitmap PDFBox-Android produces (see
+                                // hasRealTransparency), so trusting the flag alone
+                                // made the compressor skip nearly all images.
+                                if (bmp.hasAlpha() && hasRealTransparency(bmp)) continue
                                 val maxSide = maxOf(bmp.width, bmp.height)
                                 val encodeTarget = if (maxSide > preset.maxImageDim) {
                                     val ratio = preset.maxImageDim.toFloat() / maxSide.toFloat()
@@ -1136,10 +1158,16 @@ class PdfProToolsEngine(private val context: Context) {
                                 }
                                 val compressedImg = JPEGFactory.createFromImage(doc, encodeTarget, preset.jpegQuality)
                                 resources.put(name, compressedImg)
-                                recompressedCount++
+                                if (countedImageStreams.add(xObj.cosObject)) {
+                                    recompressedCount++
+                                }
                             } finally {
                                 if (scaled != null && scaled !== bmp) scaled?.recycle()
-                                bmp.recycle()
+                                // Never recycle bmp: PDImageXObject caches the
+                                // decoded bitmap in a SoftReference and returns the
+                                // same instance for every resource dictionary that
+                                // references this COSStream — recycling it corrupts
+                                // later iterations and any later rendering.
                             }
                         }
                     }
@@ -1302,6 +1330,44 @@ class PdfProToolsEngine(private val context: Context) {
         }
     }
 
+    /**
+     * PDFBox-Android decodes most Flate/raw image XObjects into manually created
+     * ARGB_8888 bitmaps whose [Bitmap.hasAlpha] flag is true even when every pixel
+     * is fully opaque (SampledImageReader never calls setHasAlpha(false)). Scanning
+     * the actual pixels is the only reliable way to tell genuinely transparent images
+     * (which JPEG re-encoding would ruin) from fully opaque ones.
+     */
+    private fun hasRealTransparency(bmp: Bitmap): Boolean {
+        val width = bmp.width
+        if (width <= 0 || bmp.height <= 0) return false
+        val row = IntArray(width)
+        for (y in 0 until bmp.height) {
+            bmp.getPixels(row, 0, width, 0, y, width, 1)
+            for (x in 0 until width) {
+                if ((row[x] ushr 24) != 0xFF) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * PDDocument.importPage() shallow-copies the page dictionary, which drops
+     * /Resources inherited from the parent /Pages node; the imported page then
+     * renders blank (pdfbox-android logs a warning about this from inside its own
+     * importPage, and its Splitter compensates in the same way). Re-attach the
+     * resolved inherited resources after importing.
+     */
+    private fun importPagePreservingResources(outDoc: PDDocument, sourcePage: PDPage): PDPage {
+        val imported = outDoc.importPage(sourcePage)
+        if (!sourcePage.cosObject.containsKey(COSName.RESOURCES)) {
+            val inherited = sourcePage.resources
+            if (inherited != null) {
+                imported.setResources(inherited)
+            }
+        }
+        return imported
+    }
+
     private fun loadPdf(file: File, password: String?): PDDocument {
         return if (!password.isNullOrEmpty()) {
             PDDocument.load(file, password)
@@ -1339,11 +1405,16 @@ class PdfProToolsEngine(private val context: Context) {
         title: String,
         status: DocumentStatus,
         hasOcrText: Boolean = false,
-        extractedText: String = ""
+        extractedText: String = "",
+        password: String? = null
     ): DocumentEntity {
         var pageCount = 0
+        var isEncrypted = false
         runCatching {
-            PDDocument.load(file).use { pageCount = it.numberOfPages }
+            loadPdf(file, password).use { doc ->
+                pageCount = doc.numberOfPages
+                isEncrypted = !password.isNullOrEmpty()
+            }
         }
         return DocumentEntity(
             title = title,
@@ -1351,8 +1422,8 @@ class PdfProToolsEngine(private val context: Context) {
             fileSizeBytes = file.length(),
             pageCount = pageCount,
             sha256 = computeSha256(file),
-            status = status.name,
-            isEncrypted = false,
+            status = (if (isEncrypted) DocumentStatus.LOCKED else status).name,
+            isEncrypted = isEncrypted,
             isSigned = false,
             hasOcrText = hasOcrText,
             extractedText = extractedText

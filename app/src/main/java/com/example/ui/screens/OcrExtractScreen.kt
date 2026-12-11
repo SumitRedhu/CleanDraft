@@ -246,9 +246,13 @@ fun OcrExtractScreen(
                     OutlinedButton(
                         onClick = {
                             viewModel.prepareAndShareOcrText(document.title, extractedText) { sendIntent ->
+                                // Mark the system flow so the vault doesn't background-lock
+                                // while the share chooser / target app is in the foreground.
+                                viewModel.markSystemFlowActive()
                                 try {
                                     context.startActivity(Intent.createChooser(sendIntent, "Share extracted text"))
                                 } catch (_: Exception) {
+                                    viewModel.clearSystemFlowActive()
                                     statusLabel = "No compatible app available to share text."
                                 }
                             }

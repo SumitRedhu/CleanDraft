@@ -211,9 +211,17 @@ fun CleanDraftApp(
     }
 
     fun launchShareChooser(intent: Intent, title: String) {
+        // The system chooser (and the share target app) move to the foreground.
+        // Without marking the system flow, the vault background-locks and purges
+        // session passwords while the user is still mid-share — mirroring what
+        // launchSystemPicker() does for the pickers.
+        viewModel.markSystemFlowActive()
         try {
             context.startActivity(Intent.createChooser(intent, title))
         } catch (_: Exception) {
+            // The chooser never launched, so the suppression window would only
+            // shield a later, unrelated backgrounding — clear it again.
+            viewModel.clearSystemFlowActive()
             viewModel.showMessage("No compatible app available to share this item.", isError = true)
         }
     }

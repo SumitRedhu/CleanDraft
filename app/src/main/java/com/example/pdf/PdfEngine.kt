@@ -21,6 +21,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.multipdf.PDFMergerUtility
 import com.tom_roush.pdfbox.multipdf.Splitter
@@ -519,7 +520,7 @@ class PdfEngine(private val context: Context) {
                             throw IllegalStateException("Selected page ${spec.originalPageIndex + 1} is out of range.")
                         }
                         val page = sourceDoc.getPage(spec.originalPageIndex)
-                        val imported = outDoc.importPage(page)
+                        val imported = importPagePreservingResources(outDoc, page)
                         val newRot = (imported.rotation + spec.additionalRotationDegrees) % 360
                         imported.rotation = if (newRot < 0) newRot + 360 else newRot
                     }
@@ -1071,6 +1072,24 @@ class PdfEngine(private val context: Context) {
         } else {
             PDDocument.load(file)
         }
+    }
+
+    /**
+     * PDDocument.importPage() shallow-copies the page dictionary, which drops
+     * /Resources inherited from the parent /Pages node; the imported page then
+     * renders blank (pdfbox-android logs a warning about this from inside its own
+     * importPage, and its Splitter compensates in the same way). Re-attach the
+     * resolved inherited resources after importing.
+     */
+    private fun importPagePreservingResources(outDoc: PDDocument, sourcePage: PDPage): PDPage {
+        val imported = outDoc.importPage(sourcePage)
+        if (!sourcePage.cosObject.containsKey(COSName.RESOURCES)) {
+            val inherited = sourcePage.resources
+            if (inherited != null) {
+                imported.setResources(inherited)
+            }
+        }
+        return imported
     }
 
     private fun resolveDisplayName(uri: Uri): String? {
