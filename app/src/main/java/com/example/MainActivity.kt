@@ -153,13 +153,27 @@ class MainActivity : FragmentActivity() {
                     Uri::class.java
                 ).orEmpty()
                 if (uris.isEmpty()) return
-                val firstType = resolveEffectiveType(type, uris.first())
-                val looksLikePdf = firstType == "application/pdf" || firstType == "application/x-pdf" ||
-                    uris.all { it.toString().lowercase().endsWith(".pdf") }
-                if (firstType.startsWith("image/")) {
-                    cleanDraftViewModel.handleIncomingImageUris(uris)
-                } else if (looksLikePdf) {
-                    cleanDraftViewModel.handleIncomingPdfUris(uris, mergeQueue = uris.size >= 2)
+                // Share sheets often hand over MIXED batches (e.g. two scans
+                // plus a photo). Routing the whole batch by the first item's
+                // type — the old behavior — sent PDFs to the image importer
+                // and images to the PDF importer, silently dropping the
+                // mismatched files. Classify every stream by its own type so
+                // mixed batches import everything.
+                val classification = classifyIncomingStreams(uris, type) { uri ->
+                    runCatching { contentResolver.getType(uri) }.getOrNull()
+                }
+                // Text files first so that, for mixed batches, the final
+                // screen state settles on the Files tab / merge queue for the
+                // more actionable PDFs.
+                classification.texts.forEach { cleanDraftViewModel.importMarkdownOrTextFile(it) }
+                if (classification.images.isNotEmpty()) {
+                    cleanDraftViewModel.handleIncomingImageUris(classification.images)
+                }
+                if (classification.pdfs.isNotEmpty()) {
+                    cleanDraftViewModel.handleIncomingPdfUris(
+                        classification.pdfs,
+                        mergeQueue = classification.pdfs.size >= 2
+                    )
                 }
             }
         }
@@ -168,4 +182,47 @@ class MainActivity : FragmentActivity() {
     companion object {
         private const val KEY_INTENT_CONSUMED = "cleandraft_incoming_intent_consumed"
     }
+}
+
+/**
+ * Classification of an ACTION_SEND_MULTIPLE stream batch by per-item type.
+ */
+internal data class IncomingStreamClassification(
+    val pdfs: List<Uri>,
+    val images: List<Uri>,
+    val texts: List<Uri>
+)
+
+/**
+ * Classifies each shared stream individually. Per-item type lookup takes
+ * precedence (senders of mixed batches declare only the first item's type
+ * or a generic wildcard); the declared type is used as a fallback when an
+ * item's own type cannot be resolved; well-known file extensions break
+ * remaining ties.
+ */
+internal fun classifyIncomingStreams(
+    uris: List<Uri>,
+    declaredType: String,
+    lookupType: (Uri) -> String?
+): IncomingStreamClassification {
+    val pdfs = mutableListOf<Uri>()
+    val images = mutableListOf<Uri>()
+    val texts = mutableListOf<Uri>()
+    uris.forEach { uri ->
+        val lower = uri.toString().lowercase()
+        val lookedUp = runCatching { lookupType(uri).orEmpty() }.getOrDefault("")
+        val effectiveType = when {
+            lookedUp.isNotBlank() && lookedUp != "*/*" && lookedUp != "application/octet-stream" -> lookedUp
+            declaredType.isNotBlank() && declaredType != "*/*" && declaredType != "application/octet-stream" -> declaredType
+            else -> lookedUp.ifBlank { declaredType }
+        }
+        when {
+            effectiveType == "application/pdf" || effectiveType == "application/x-pdf" ||
+                lower.endsWith(".pdf") -> pdfs.add(uri)
+            effectiveType.startsWith("image/") -> images.add(uri)
+            effectiveType == "text/markdown" || effectiveType == "text/plain" ||
+                lower.endsWith(".md") || lower.endsWith(".txt") -> texts.add(uri)
+        }
+    }
+    return IncomingStreamClassification(pdfs = pdfs, images = images, texts = texts)
 }
