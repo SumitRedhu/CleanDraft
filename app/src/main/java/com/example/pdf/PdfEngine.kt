@@ -524,6 +524,10 @@ class PdfEngine(private val context: Context) {
                         val newRot = (imported.rotation + spec.additionalRotationDegrees) % 360
                         imported.rotation = if (newRot < 0) newRot + 360 else newRot
                     }
+                    // The source was decrypted in memory with the user's
+                    // password; the processed copy must not silently become
+                    // an unprotected file.
+                    outDoc.reapplyPasswordProtection(password)
                     outDoc.save(destFile)
                 }
             }
@@ -531,7 +535,8 @@ class PdfEngine(private val context: Context) {
             inspectAndBuildEntity(
                 file = destFile,
                 title = cleanTitle,
-                status = status
+                status = status,
+                password = password
             )
         } catch (t: Throwable) {
             runCatching { destFile.delete() }
@@ -559,16 +564,20 @@ class PdfEngine(private val context: Context) {
                 val splitDocs = splitter.split(sourceDoc)
                 splitDocs.forEachIndexed { index, partDoc ->
                     partDoc.use { doc ->
-                        doc.isAllSecurityToBeRemoved = true
                         val partTitle = WorkspacePathGuard.sanitizeDisplayTitle("${cleanBase}_Part_${index + 1}", fallback = "Split_Part_${index + 1}")
                         val destFile = createUniqueWorkspaceFile(partTitle)
                         createdFiles.add(destFile)
+                        // Re-apply the user's password so split parts keep the
+                        // source document's protection instead of being saved
+                        // as decrypted copies.
+                        doc.reapplyPasswordProtection(password)
                         doc.save(destFile)
                         results.add(
                             inspectAndBuildEntity(
                                 file = destFile,
                                 title = partTitle,
-                                status = DocumentStatus.SPLIT
+                                status = DocumentStatus.SPLIT,
+                                password = password
                             )
                         )
                     }
@@ -611,9 +620,6 @@ class PdfEngine(private val context: Context) {
 
         try {
             loadPdfDocument(inputFile, password).use { doc ->
-                if (!password.isNullOrEmpty()) {
-                    doc.isAllSecurityToBeRemoved = true
-                }
                 if (doc.numberOfPages <= 0) {
                     throw IllegalStateException("PDF has 0 pages.")
                 }
@@ -664,6 +670,7 @@ class PdfEngine(private val context: Context) {
                         cs.endText()
                     }
                 }
+                doc.reapplyPasswordProtection(password)
                 doc.save(destFile)
             }
 
@@ -671,7 +678,8 @@ class PdfEngine(private val context: Context) {
                 file = destFile,
                 title = cleanTitle,
                 status = DocumentStatus.SIGNED,
-                isSigned = true
+                isSigned = true,
+                password = password
             )
         } catch (t: Throwable) {
             runCatching { destFile.delete() }

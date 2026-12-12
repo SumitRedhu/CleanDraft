@@ -22,8 +22,6 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
-import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
-import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
@@ -398,9 +396,6 @@ class PdfProToolsEngine(private val context: Context) {
 
         try {
             loadPdf(inputFile, password).use { doc ->
-                if (!password.isNullOrEmpty()) {
-                    doc.isAllSecurityToBeRemoved = true
-                }
                 val form = doc.documentCatalog.acroForm
                     ?: throw IllegalStateException("This PDF does not contain an interactive AcroForm.")
                 for (field in form.fieldTree) {
@@ -438,10 +433,13 @@ class PdfProToolsEngine(private val context: Context) {
                         )
                     }
                 }
+                // Keep the source document's password protection on the
+                // filled copy instead of silently saving a decrypted file.
+                doc.reapplyPasswordProtection(password)
                 doc.save(destFile)
             }
 
-            buildEntity(destFile, cleanTitle, DocumentStatus.STAMPED)
+            buildEntity(destFile, cleanTitle, DocumentStatus.STAMPED, password = password)
         } catch (t: Throwable) {
             runCatching { destFile.delete() }
             throw t
@@ -491,9 +489,6 @@ class PdfProToolsEngine(private val context: Context) {
         password: String? = null
     ) {
         loadPdf(inputFile, password).use { doc ->
-            if (!password.isNullOrEmpty()) {
-                doc.isAllSecurityToBeRemoved = true
-            }
             val info = doc.documentInformation
             val savedCreation = if (preserveDates) info.creationDate else null
             val savedMod = if (preserveDates) info.modificationDate else null
@@ -530,14 +525,9 @@ class PdfProToolsEngine(private val context: Context) {
                 }
             }
             if (!password.isNullOrEmpty()) {
-                // The scrub ran on a decrypted in-memory copy. Without re-applying
-                // the user's password the saved file would silently become an
-                // unprotected document (protect() resets isAllSecurityToBeRemoved,
-                // which is exactly what we want here).
-                doc.isAllSecurityToBeRemoved = false
-                doc.protect(
-                    StandardProtectionPolicy(password, password, AccessPermission())
-                )
+                // The scrub ran on a decrypted in-memory copy; re-apply the
+                // user's password so the saved copy stays protected.
+                doc.reapplyPasswordProtection(password)
             }
             doc.save(destFile)
         }
@@ -744,9 +734,6 @@ class PdfProToolsEngine(private val context: Context) {
             if (sourceDoc.numberOfPages <= 0) {
                 throw IllegalStateException("PDF has 0 pages.")
             }
-            if (!password.isNullOrEmpty()) {
-                sourceDoc.isAllSecurityToBeRemoved = true
-            }
             val blackoutPages = byPage.filterValues { list -> list.any { it.kind == MarkupKind.BLACKOUT } }.keys
 
             if (blackoutPages.isEmpty()) {
@@ -777,6 +764,9 @@ class PdfProToolsEngine(private val context: Context) {
                         }
                     }
                 }
+                // Keep the source document's password protection on the saved
+                // copy instead of silently saving a decrypted file.
+                sourceDoc.reapplyPasswordProtection(password)
                 sourceDoc.save(destFile)
             } else {
                 // Render blackout pages to flattened bitmaps while keeping untouched pages vector
@@ -874,6 +864,9 @@ class PdfProToolsEngine(private val context: Context) {
                                         }
                                     }
                                 }
+                                // The rebuilt output inherits the source
+                                // document's password protection.
+                                outDoc.reapplyPasswordProtection(password)
                                 outDoc.save(destFile)
                             }
                         }
@@ -887,7 +880,8 @@ class PdfProToolsEngine(private val context: Context) {
             buildEntity(
                 file = destFile,
                 title = cleanTitle,
-                status = if (hasRedactions) DocumentStatus.REDACTED else DocumentStatus.STAMPED
+                status = if (hasRedactions) DocumentStatus.REDACTED else DocumentStatus.STAMPED,
+                password = password
             )
         } catch (t: Throwable) {
             runCatching { destFile.delete() }
@@ -985,6 +979,9 @@ class PdfProToolsEngine(private val context: Context) {
                                 }
                             }
                         }
+                        // The rebuilt searchable copy inherits the source
+                        // document's password protection.
+                        outDoc.reapplyPasswordProtection(password)
                         outDoc.save(destFile)
                     }
                 }
@@ -995,7 +992,8 @@ class PdfProToolsEngine(private val context: Context) {
                 title = cleanTitle,
                 status = DocumentStatus.OCR_PDF,
                 hasOcrText = transcript.isNotBlank(),
-                extractedText = transcript
+                extractedText = transcript,
+                password = password
             )
         } catch (t: Throwable) {
             runCatching { destFile.delete() }
@@ -1021,9 +1019,6 @@ class PdfProToolsEngine(private val context: Context) {
 
         try {
             loadPdf(inputFile, password).use { doc ->
-            if (!password.isNullOrEmpty()) {
-                doc.isAllSecurityToBeRemoved = true
-            }
             val total = doc.numberOfPages
             if (total <= 0) {
                 throw IllegalStateException("PDF has 0 pages.")
@@ -1097,10 +1092,13 @@ class PdfProToolsEngine(private val context: Context) {
                     }
                 }
             }
+            // Keep the source document's password protection on the stamped
+            // copy instead of silently saving a decrypted file.
+            doc.reapplyPasswordProtection(password)
             doc.save(destFile)
         }
 
-            buildEntity(destFile, cleanTitle, DocumentStatus.STAMPED)
+            buildEntity(destFile, cleanTitle, DocumentStatus.STAMPED, password = password)
         } catch (t: Throwable) {
             runCatching { destFile.delete() }
             throw t
@@ -1127,9 +1125,6 @@ class PdfProToolsEngine(private val context: Context) {
 
         try {
             loadPdf(inputFile, password).use { doc ->
-                if (!password.isNullOrEmpty()) {
-                    doc.isAllSecurityToBeRemoved = true
-                }
                 for (page in doc.pages) {
                     val resources = page.resources ?: continue
                     for (name in resources.xObjectNames.toList()) {
@@ -1172,6 +1167,9 @@ class PdfProToolsEngine(private val context: Context) {
                         }
                     }
                 }
+                // The recompressed copy keeps the source document's password
+                // protection instead of silently becoming a decrypted file.
+                doc.reapplyPasswordProtection(password)
                 doc.save(tempRecompressed)
             }
 
@@ -1184,7 +1182,7 @@ class PdfProToolsEngine(private val context: Context) {
             }
 
             val compressedSize = destFile.length()
-            val entity = buildEntity(destFile, cleanTitle, DocumentStatus.COMPRESSED)
+            val entity = buildEntity(destFile, cleanTitle, DocumentStatus.COMPRESSED, password = password)
             CompressionResult(
                 document = entity,
                 originalBytes = originalSize,

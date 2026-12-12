@@ -36,6 +36,7 @@ import com.example.pdf.SignatureStrokeCodec
 import com.example.pdf.StampConfig
 import com.example.pdf.mergeSinglePageOcrTranscript
 import com.example.pdf.searchPageTexts
+import com.example.ui.components.ClipboardPrivacyHelper
 import com.example.ui.screens.formatSize
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -135,6 +136,10 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
     fun setAppUnlocked(unlocked: Boolean) {
         if (unlocked) {
             systemFlowLockPolicy.clearSystemFlowActive()
+        } else {
+            // Explicitly ending the session also clears any sensitive text
+            // we placed on the clipboard — it must not outlive the vault.
+            ClipboardPrivacyHelper.clearSensitiveClipIfStillOurs(getApplication())
         }
         localState.update {
             if (unlocked) {
@@ -935,7 +940,8 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                         isBusy = false,
                         busyMessage = "",
                         activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = "Saved ${result.title}.pdf (${result.pageCount} pages)."
+                        statusBannerMessage = "Saved ${result.title}.pdf (${result.pageCount} pages)" +
+                            encryptionPreservedSuffix(password)
                     )
                 }
             } catch (e: Exception) {
@@ -967,7 +973,8 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                         isBusy = false,
                         busyMessage = "",
                         activeEditor = null,
-                        statusBannerMessage = "Split into ${parts.size} separate PDF files."
+                        statusBannerMessage = "Split into ${parts.size} separate PDF files" +
+                            encryptionPreservedSuffix(password)
                     )
                 }
             } catch (e: Exception) {
@@ -1047,7 +1054,8 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                         isBusy = false,
                         busyMessage = "",
                         activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = "Signed PDF saved with SHA-256 verification."
+                        statusBannerMessage = "Signed PDF saved with SHA-256 verification" +
+                            encryptionPreservedSuffix(password)
                     )
                 }
             } catch (e: Exception) {
@@ -1189,11 +1197,13 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                         isBusy = false,
                         busyMessage = "",
                         activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = if (flattenForm) {
-                            "Saved & flattened form PDF (${filledDoc.title}.pdf)."
-                        } else {
-                            "Saved editable filled PDF (${filledDoc.title}.pdf)."
-                        }
+                        statusBannerMessage = (
+                            if (flattenForm) {
+                                "Saved & flattened form PDF (${filledDoc.title}.pdf)"
+                            } else {
+                                "Saved editable filled PDF (${filledDoc.title}.pdf)"
+                            }
+                            ) + encryptionPreservedSuffix(password)
                     )
                 }
             } catch (e: Exception) {
@@ -1311,7 +1321,8 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                         isBusy = false,
                         busyMessage = "",
                         activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = "Saved ${updated.title}.pdf with flattened redactions."
+                        statusBannerMessage = "Saved ${updated.title}.pdf with flattened redactions" +
+                            encryptionPreservedSuffix(password)
                     )
                 }
             } catch (e: Exception) {
@@ -1344,7 +1355,8 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                         isBusy = false,
                         busyMessage = "",
                         activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = "Saved searchable OCR PDF (${searchable.title}.pdf)."
+                        statusBannerMessage = "Saved searchable OCR PDF (${searchable.title}.pdf)" +
+                            encryptionPreservedSuffix(password)
                     )
                 }
             } catch (e: Exception) {
@@ -1380,7 +1392,8 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                         isBusy = false,
                         busyMessage = "",
                         activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = "Saved stamped PDF (${stamped.title}.pdf)."
+                        statusBannerMessage = "Saved stamped PDF (${stamped.title}.pdf)" +
+                            encryptionPreservedSuffix(password)
                     )
                 }
             } catch (e: Exception) {
@@ -1419,9 +1432,11 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                         busyMessage = "",
                         activeEditor = ActiveEditorScreen.Viewer(newId),
                         statusBannerMessage = if (savedBytes > 0) {
-                            "Compressed by $pct% (saved ${formatSize(savedBytes)}, ${result.imagesRecompressed} images optimized)."
+                            "Compressed by $pct% (saved ${formatSize(savedBytes)}, ${result.imagesRecompressed} images optimized)" +
+                                encryptionPreservedSuffix(password)
                         } else {
-                            "Already compact (${formatSize(result.compressedBytes)} — vector structure preserved)."
+                            "Already compact (${formatSize(result.compressedBytes)} — vector structure preserved)" +
+                                encryptionPreservedSuffix(password)
                         }
                     )
                 }
@@ -1898,6 +1913,9 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
             localState.update { it.copy(statusBannerMessage = "Cleared preview render & export caches.") }
         }
     }
+
+    private fun encryptionPreservedSuffix(password: String?): String =
+        if (password != null) " — password protection preserved." else ""
 
     private fun filterSafeIncomingUris(uris: List<Uri>): List<Uri> {
         if (uris.isEmpty()) return emptyList()
