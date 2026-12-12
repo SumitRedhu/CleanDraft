@@ -17,3 +17,5 @@ local.properties
 .env
 debug.keystore
 .android-preview/
+# Release signing keys must never be committed.
+*.jks
