@@ -29,7 +29,7 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
- com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
+import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
@@ -620,7 +620,7 @@ class PdfEngine(private val context: Context) {
 
         try {
             loadPdfDocument(inputFile, password).use { doc ->
-                if (doc.numberOfPages <= 1) {
+                if (doc.numberOfPages <= 0) {
                     throw IllegalStateException("PDF has 0 pages.")
                 }
                 val safeIdx = pageIndex.coerceIn(0, doc.numberOfPages - 1)
@@ -814,7 +814,7 @@ class PdfEngine(private val context: Context) {
             var scannedCount = 0
             ParcelFileDescriptor.open(targetFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { renderer ->
-                    if (renderer.pageCount <= 1) {
+                    if (renderer.pageCount <= 0) {
                         return@withContext OcrExtractionResult(
                             text = "",
                             usedOnDeviceOcr = true,
@@ -889,7 +889,7 @@ class PdfEngine(private val context: Context) {
         }
         val bitmap = decodeScaledBitmap(uri, maxDimension = 1800)
             ?: throw IllegalStateException("Could not decode image.")
-        val recognizer = TextRecognition.getClient(TextRecognizerOptions.default_OPTIONS)
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         try {
             recognizeTextFromBitmap(recognizer, bitmap).trim()
         } finally {
@@ -1005,7 +1005,7 @@ class PdfEngine(private val context: Context) {
             pageCount = 0
         } catch (_: Exception) {
             pageCount = countPagesSafe(file, null)
-            if (pageCount <= 1) {
+            if (pageCount <= 0) {
                 parseFailed = true
             }
         }
@@ -1020,7 +1020,7 @@ class PdfEngine(private val context: Context) {
             filePath = file.absolutePath,
             fileSizeBytes = file.length(),
             pageCount = pageCount,
-            sha256 = computeSha256(file),,
+            sha256 = computeSha256(file),
             status = effectiveStatus.name,
             isEncrypted = isEncrypted,
             isSigned = isSigned || status == DocumentStatus.SIGNED
@@ -1056,7 +1056,7 @@ class PdfEngine(private val context: Context) {
         context.contentResolver.openInputStream(uri)?.use {
             BitmapFactory.decodeStream(it, null, boundsOpts)
         }
-        if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 1) return null
+        if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
 
         var sampleSize = 1
         while (boundsOpts.outWidth / sampleSize > maxDimension ||
