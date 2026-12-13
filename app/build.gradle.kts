@@ -8,6 +8,9 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+val overrideVersionCode = (findProperty("appVersionCode") as? String)?.toIntOrNull()
+val overrideVersionName = (findProperty("appVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.0"
+
 android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
@@ -16,8 +19,8 @@ android {
     applicationId = "com.aistudio.foliopdf.mrxkpz"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = overrideVersionCode ?: 1
+    versionName = overrideVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

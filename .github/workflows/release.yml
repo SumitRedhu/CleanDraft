@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to publish (e.g. v1.0.0)'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -12,30 +18,45 @@ jobs:
   release:
     name: Build, sign and publish
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
       KEYSTORE_PATH: ${{ runner.temp }}/upload.jks
     steps:
       - name: Check out
         uses: actions/checkout@v5
 
-      - name: Validate tag format
+      - name: Resolve and validate tag format
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
         run: |
-          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Tag '$GITHUB_REF_NAME' must be a plain version like v1.0.0 (no pre-release suffixes)."
+          TAG_NAME="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if ! [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$TAG_NAME' must be a plain SemVer tag like v1.0.0 (no pre-release suffixes)."
             exit 1
           fi
+          VERSION="${TAG_NAME#v}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+          VERSION_CODE=$(( 10#$MAJOR * 1000000 + 10#$MINOR * 10000 + 10#$PATCH * 100 ))
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
 
       - name: Verify signing secrets are configured
         env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           missing=0
-          for secret_name in KEYSTORE_BASE64 STORE_PASSWORD KEY_PASSWORD; do
+          if [ -z "${RELEASE_KEYSTORE_BASE64:-$KEYSTORE_BASE64}" ]; then
+            echo "::error::Repository secret 'RELEASE_KEYSTORE_BASE64' (or 'KEYSTORE_BASE64') is not set."
+            missing=1
+          fi
+          for secret_name in STORE_PASSWORD KEY_PASSWORD; do
             if [ -z "${!secret_name}" ]; then
-              echo "::error::Repository secret '$secret_name' is not set. See README section 'Maintainer: release signing setup'."
+              echo "::error::Repository secret '$secret_name' is not set."
               missing=1
             fi
           done
@@ -50,49 +71,68 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Decode upload keystore
+      - name: Prepare keystores and Gradle wrapper
         env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+        run: |
+          KEYSTORE_B64="${RELEASE_KEYSTORE_BASE64:-$KEYSTORE_BASE64}"
+          printf '%s' "$KEYSTORE_B64" | tr -d '\n\r ' | base64 --decode > "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          if [ -f debug.keystore ]; then
+            echo "Using existing debug.keystore"
+          elif [ -f debug.keystore.base64 ]; then
+            base64 --decode debug.keystore.base64 > debug.keystore
+          else
+            keytool -genkeypair -keystore debug.keystore -alias androiddebugkey \
+              -storepass android -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          test -s debug.keystore
+          chmod +x gradlew
+          mkdir -p dist
 
       - name: Unit tests
-        run: |
-          keytool -genkeypair -keystore debug.keystore -alias androiddebugkey \
-            -storepass android -keypass android -keyalg RSA -keysize 2048 \
-            -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-          ./gradlew :app:testDebugUnitTest
+        run: ./gradlew :app:testDebugUnitTest
 
-      - name: Stamp tag version into the build
-        run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$TAG"
-          VERSION_CODE=$(( MAJOR * 1000000 + MINOR * 10000 + PATCH * 100 ))
-          echo "Stamping versionName=\"$TAG\", versionCode=$VERSION_CODE"
-          sed -i "s/versionCode = [0-9]*/versionCode = $VERSION_CODE/" app/build.gradle.kts
-          sed -i "s/versionName = \"[^\"]*\"/versionName = \"$TAG\"/" app/build.gradle.kts
-          grep -n 'versionCode\|versionName' app/build.gradle.kts
-
-      - name: Build signed APK and AAB
+      - name: Build signed APK and Play Store AAB
         env:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease :app:bundleRelease
+        run: |
+          ./gradlew :app:assembleRelease :app:bundleRelease \
+            -PappVersionCode="${{ steps.meta.outputs.version_code }}" \
+            -PappVersionName="${{ steps.meta.outputs.version_name }}"
+          cp app/build/outputs/apk/release/app-release.apk "dist/CleanDraft-${{ steps.meta.outputs.version_name }}.apk"
+          cp app/build/outputs/bundle/release/app-release.aab "dist/CleanDraft-${{ steps.meta.outputs.version_name }}.aab"
+          rm -f "$KEYSTORE_PATH"
 
       - name: Verify APK signature
         run: |
-          sdkmanager --install "build-tools;34.0.0" > /dev/null
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs \
-            app/build/outputs/apk/release/app-release.apk
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n1)
+          if [ -z "$APKSIGNER" ]; then
+            yes | sdkmanager --licenses > /dev/null || true
+            sdkmanager --install "build-tools;35.0.0" > /dev/null
+            APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          fi
+          "$APKSIGNER" verify --print-certs "dist/CleanDraft-${{ steps.meta.outputs.version_name }}.apk"
 
-      - name: Create GitHub release
+      - name: Upload release build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cleandraft-release-${{ steps.meta.outputs.version_name }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          cp app/build/outputs/apk/release/app-release.apk "CleanDraft-${TAG}.apk"
-          cp app/build/outputs/bundle/release/app-release.aab "CleanDraft-${TAG}.aab"
-          gh release create "$GITHUB_REF_NAME" \
-            --title "CleanDraft ${GITHUB_REF_NAME}" \
-            --generate-notes \
-            "CleanDraft-${TAG}.apk" \
-            "CleanDraft-${TAG}.aab"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: CleanDraft ${{ steps.meta.outputs.tag }}
+          files: dist/*
+          generate_release_notes: true
+          make_latest: true
+          draft: false
+          prerelease: false

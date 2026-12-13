@@ -80,17 +80,17 @@ CI signs release artifacts using repository secrets, consumed by the signing con
 
 | Secret | Value |
 | --- | --- |
-| `KEYSTORE_BASE64` | base64 of the upload keystore |
-| `STORE_PASSWORD` | keystore password |
-| `KEY_PASSWORD` | key password |
+| `RELEASE_KEYSTORE_BASE64` | Base64 of the upload keystore (`KEYSTORE_BASE64` also accepted) |
+| `STORE_PASSWORD` | Keystore password |
+| `KEY_PASSWORD` | Key password |
 
 ```bash
 keytool -genkeypair -v -keystore my-upload-key.jks -alias upload \
-  -keyalg RSA -keysize 4096 -validity 10000
-base64 -w0 my-upload-key.jks   # paste the output as the KEYSTORE_BASE64 secret
+  -keyalg RSA -keysize 2048 -validity 10000
+base64 -w0 my-upload-key.jks   # paste the output as the RELEASE_KEYSTORE_BASE64 secret
 ```
 
-Cut a release:
+Cut a release by pushing a SemVer tag (or triggering **Actions → Release → Run workflow**):
 
 ```bash
 git tag v1.0.0

@@ -20,5 +20,8 @@ internal fun PDDocument.reapplyPasswordProtection(password: String?) {
     // protect() resets isAllSecurityToBeRemoved, which is exactly what we want
     // here: any earlier "save decrypted" intent is overridden.
     isAllSecurityToBeRemoved = false
-    protect(StandardProtectionPolicy(password, password, AccessPermission()))
+    val policy = StandardProtectionPolicy(password, password, AccessPermission()).apply {
+        encryptionKeyLength = 128
+    }
+    protect(policy)
 }

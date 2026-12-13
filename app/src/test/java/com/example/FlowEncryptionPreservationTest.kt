@@ -133,6 +133,7 @@ class FlowEncryptionPreservationTest {
         }
         PDDocument.load(file, PW).use { doc ->
             assertEquals(expectedPages, doc.numberOfPages)
+            assertEquals(128, doc.encryption.length)
         }
     }
 

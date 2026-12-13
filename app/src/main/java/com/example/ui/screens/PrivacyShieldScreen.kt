@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.GppGood
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PrivacyTip
 import androidx.compose.material.icons.outlined.VerifiedUser
@@ -236,6 +237,19 @@ fun PrivacyShieldScreen(
                                 },
                                 modifier = Modifier.testTag("toggle_biometric_lock")
                             )
+                        }
+
+                        if (uiState.privacySettings.biometricLockEnabled) {
+                            OutlinedButton(
+                                onClick = { viewModel.setAppUnlocked(false) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("lock_vault_now_button")
+                            ) {
+                                Icon(Icons.Outlined.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Lock Vault Now & Clear Sensitive Clipboard")
+                            }
                         }
 
                         Row(
