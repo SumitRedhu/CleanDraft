@@ -22,38 +22,11 @@ abstract class CleanDraftDatabase : RoomDatabase() {
 
         fun getInstance(context: Context): CleanDraftDatabase {
             return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: buildInstance(context.applicationContext).also { INSTANCE = it }
-            }
-        }
-
-        private fun buildInstance(appContext: Context): CleanDraftDatabase {
-            val legacyVaultMigrated = LegacyDatabaseMigrator.migrateLegacyDatabaseIfNeeded(appContext)
-            LegacyDatabaseMigrator.migrateLegacyPreferencesIfNeeded(appContext)
-
-            val database = Room.databaseBuilder(
-                appContext,
-                CleanDraftDatabase::class.java,
-                DATABASE_NAME
-            ).build()
-
-            if (!legacyVaultMigrated) return database
-
-            // The legacy vault was swapped in under the new file name: force Room
-            // to validate its schema right now. If the legacy install used a
-            // different schema at the same version, hand the file back to the
-            // legacy name and start from an empty vault instead of crash-looping
-            // with "Room cannot verify the data integrity" on every open.
-            return try {
-                database.openHelper.writableDatabase
-                database
-            } catch (_: RuntimeException) {
-                runCatching { database.close() }
-                LegacyDatabaseMigrator.rollbackLegacyDatabase(appContext)
-                Room.databaseBuilder(
-                    appContext,
+                INSTANCE ?: Room.databaseBuilder(
+                    context.applicationContext,
                     CleanDraftDatabase::class.java,
                     DATABASE_NAME
-                ).build()
+                ).build().also { INSTANCE = it }
             }
         }
     }
