@@ -9,6 +9,8 @@ Zero-snooping, offline PDF studio for Android: merge, split, sign, redact, scrub
 - **Clipboard hygiene.** Text copied from the OCR screen auto-clears after 60 seconds, and a clip that another app placed in the meantime is never touched.
 - **Encryption survives processing.** Password-protected PDFs stay protected in every output: edit, split, sign, form-fill, markup/redact, OCR, watermark/page numbers and compression all re-apply your password before saving.
 
+See [PRIVACY.md](PRIVACY.md) for the full Privacy Policy used for Google Play distribution.
+
 ## Features
 
 - **Merge & split** — combine PDFs or split into chunks, with a share-sheet merge queue
