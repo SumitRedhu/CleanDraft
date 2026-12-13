@@ -51,6 +51,17 @@ jobs:
       - name: Build debug APK
         run: ./gradlew :app:assembleDebug
 
+      - name: Cache Robolectric SDK jars
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: robolectric-sdk-16-robolectric-13921718-i7-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            robolectric-sdk-16-robolectric-13921718-i7-
+
+      - name: Prefetch Robolectric SDK 36
+        run: bash .github/scripts/prefetch-robolectric-sdk.sh 16-robolectric-13921718-i7
+
       - name: Unit tests
         run: ./gradlew :app:testDebugUnitTest
 
