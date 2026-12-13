@@ -19,8 +19,6 @@ jobs:
     name: Build, sign and publish
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      KEYSTORE_PATH: ${{ runner.temp }}/upload.jks
     steps:
       - name: Check out
         uses: actions/checkout@v5
@@ -73,6 +71,7 @@ jobs:
 
       - name: Prepare keystores and Gradle wrapper
         env:
+          KEYSTORE_PATH: ${{ runner.temp }}/upload.jks
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
@@ -97,6 +96,7 @@ jobs:
 
       - name: Build signed APK and Play Store AAB
         env:
+          KEYSTORE_PATH: ${{ runner.temp }}/upload.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
