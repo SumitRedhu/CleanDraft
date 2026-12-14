@@ -27,6 +27,9 @@ import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
 import com.tom_roush.pdfbox.pdmodel.graphics.state.RenderingMode
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDocumentOutline
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineNode
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDCheckBox
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDChoice
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDRadioButton
@@ -462,6 +465,8 @@ class PdfProToolsEngine(private val context: Context) {
 
     suspend fun createScrubbedExportTempCopy(
         inputFile: File,
+        stripMetadata: Boolean = true,
+        stripScriptsAndLinks: Boolean = false,
         password: String? = null
     ): File = withContext(Dispatchers.IO) {
         ensureInit()
@@ -470,8 +475,9 @@ class PdfProToolsEngine(private val context: Context) {
             scrubMetadataIntoDestination(
                 inputFile = inputFile,
                 destFile = tmp,
+                stripMetadata = stripMetadata,
                 preserveDates = false,
-                stripScriptsAndLinks = true,
+                stripScriptsAndLinks = stripScriptsAndLinks,
                 password = password
             )
             tmp
@@ -484,32 +490,35 @@ class PdfProToolsEngine(private val context: Context) {
     private fun scrubMetadataIntoDestination(
         inputFile: File,
         destFile: File,
+        stripMetadata: Boolean = true,
         preserveDates: Boolean,
         stripScriptsAndLinks: Boolean = true,
         password: String? = null
     ) {
         loadPdf(inputFile, password).use { doc ->
-            val info = doc.documentInformation
-            val savedCreation = if (preserveDates) info.creationDate else null
-            val savedMod = if (preserveDates) info.modificationDate else null
-
-            // Remove all keys including custom tracking fields
-            val keys = info.metadataKeys.toList()
-            keys.forEach { key ->
-                info.setCustomMetadataValue(key, null)
-            }
-            info.title = null
-            info.author = null
-            info.subject = null
-            info.keywords = null
-            info.creator = null
-            info.producer = null
-            info.creationDate = savedCreation
-            info.modificationDate = savedMod
-
-            // Strip XMP metadata block while preserving bookmarks/outline & structure tree
             val catalog = doc.documentCatalog
-            catalog.metadata = null
+            if (stripMetadata) {
+                val info = doc.documentInformation
+                val savedCreation = if (preserveDates) info.creationDate else null
+                val savedMod = if (preserveDates) info.modificationDate else null
+
+                // Remove all keys including custom tracking fields
+                val keys = info.metadataKeys.toList()
+                keys.forEach { key ->
+                    info.setCustomMetadataValue(key, null)
+                }
+                info.title = null
+                info.author = null
+                info.subject = null
+                info.keywords = null
+                info.creator = null
+                info.producer = null
+                info.creationDate = savedCreation
+                info.modificationDate = savedMod
+
+                // Strip XMP metadata block while preserving bookmarks/outline & structure tree
+                catalog.metadata = null
+            }
 
             if (stripScriptsAndLinks) {
                 catalog.openAction = null
@@ -864,6 +873,7 @@ class PdfProToolsEngine(private val context: Context) {
                                         }
                                     }
                                 }
+                                copyDocumentOutline(sourceDoc, outDoc)
                                 // The rebuilt output inherits the source
                                 // document's password protection.
                                 outDoc.reapplyPasswordProtection(password)
@@ -1374,15 +1384,46 @@ class PdfProToolsEngine(private val context: Context) {
         }
     }
 
-    private fun matchPiiCategory(lineText: String): String? {
-        return when {
-            EMAIL_REGEX.containsMatchIn(lineText) -> "Email"
-            SSN_REGEX.containsMatchIn(lineText) -> "SSN"
-            CARD_REGEX.containsMatchIn(lineText) -> "Card"
-            PHONE_REGEX.containsMatchIn(lineText) -> "Phone"
-            else -> null
+    private fun copyDocumentOutline(sourceDoc: PDDocument, outDoc: PDDocument) {
+        val srcOutline = runCatching { sourceDoc.documentCatalog.documentOutline }.getOrNull() ?: return
+        if (!srcOutline.hasChildren()) return
+        val sourcePages = sourceDoc.pages.toList()
+        val destOutline = PDDocumentOutline()
+        copyOutlineChildren(srcOutline, destOutline, sourceDoc, sourcePages, outDoc)
+        if (destOutline.hasChildren()) {
+            outDoc.documentCatalog.documentOutline = destOutline
         }
     }
+
+    private fun copyOutlineChildren(
+        srcParent: PDOutlineNode,
+        dstParent: PDOutlineNode,
+        sourceDoc: PDDocument,
+        sourcePages: List<PDPage>,
+        outDoc: PDDocument
+    ) {
+        for (srcItem in srcParent.children()) {
+            val title = srcItem.title ?: continue
+            val cloned = PDOutlineItem().apply {
+                this.title = title
+                this.isBold = srcItem.isBold
+                this.isItalic = srcItem.isItalic
+            }
+            val destPage = runCatching { srcItem.findDestinationPage(sourceDoc) }.getOrNull()
+            if (destPage != null) {
+                val pageIndex = sourcePages.indexOf(destPage)
+                if (pageIndex in 0 until outDoc.numberOfPages) {
+                    cloned.setDestination(outDoc.getPage(pageIndex))
+                }
+            }
+            dstParent.addLast(cloned)
+            if (srcItem.hasChildren()) {
+                copyOutlineChildren(srcItem, cloned, sourceDoc, sourcePages, outDoc)
+            }
+        }
+    }
+
+    private fun matchPiiCategory(lineText: String): String? = matchPiiCategoryLine(lineText)
 
     private suspend fun recognizeVisionText(
         recognizer: com.google.mlkit.vision.text.TextRecognizer,
@@ -1451,5 +1492,51 @@ class PdfProToolsEngine(private val context: Context) {
         private val PHONE_REGEX = Regex("""(\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}""")
         private val SSN_REGEX = Regex("""\b\d{3}-\d{2}-\d{4}\b""")
         private val CARD_REGEX = Regex("""\b(?:\d{4}[\s-]?){3}\d{4}\b""")
+        private val AADHAAR_REGEX = Regex("""\b[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}\b""")
+
+        private val VERHOEFF_D = arrayOf(
+            intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+            intArrayOf(1, 2, 3, 4, 0, 6, 7, 8, 9, 5),
+            intArrayOf(2, 3, 4, 0, 1, 7, 8, 9, 5, 6),
+            intArrayOf(3, 4, 0, 1, 2, 8, 9, 5, 6, 7),
+            intArrayOf(4, 0, 1, 2, 3, 9, 5, 6, 7, 8),
+            intArrayOf(5, 9, 8, 7, 6, 0, 4, 3, 2, 1),
+            intArrayOf(6, 5, 9, 8, 7, 1, 0, 4, 3, 2),
+            intArrayOf(7, 6, 5, 9, 8, 2, 1, 0, 4, 3),
+            intArrayOf(8, 7, 6, 5, 9, 3, 2, 1, 0, 4),
+            intArrayOf(9, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+        )
+        private val VERHOEFF_P = arrayOf(
+            intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+            intArrayOf(1, 5, 7, 6, 2, 8, 3, 0, 9, 4),
+            intArrayOf(5, 8, 0, 3, 7, 9, 6, 1, 4, 2),
+            intArrayOf(8, 9, 1, 6, 0, 4, 3, 5, 2, 7),
+            intArrayOf(9, 4, 5, 3, 1, 2, 6, 8, 7, 0),
+            intArrayOf(4, 2, 8, 6, 5, 7, 3, 9, 0, 1),
+            intArrayOf(2, 7, 9, 3, 8, 0, 6, 4, 1, 5),
+            intArrayOf(7, 0, 4, 6, 9, 1, 3, 2, 5, 8)
+        )
+
+        internal fun isValidVerhoeffAadhaar(raw: String): Boolean {
+            val digits = raw.filter { it.isDigit() }
+            if (digits.length != 12 || digits.first() !in '2'..'9') return false
+            var c = 0
+            for (i in digits.indices) {
+                val digit = digits[digits.length - 1 - i] - '0'
+                c = VERHOEFF_D[c][VERHOEFF_P[i % 8][digit]]
+            }
+            return c == 0
+        }
+
+        internal fun matchPiiCategoryLine(lineText: String): String? {
+            return when {
+                EMAIL_REGEX.containsMatchIn(lineText) -> "Email"
+                SSN_REGEX.containsMatchIn(lineText) -> "SSN"
+                CARD_REGEX.containsMatchIn(lineText) -> "Card"
+                AADHAAR_REGEX.findAll(lineText).any { isValidVerhoeffAadhaar(it.value) } -> "Aadhaar"
+                PHONE_REGEX.containsMatchIn(lineText) -> "Phone"
+                else -> null
+            }
+        }
     }
 }

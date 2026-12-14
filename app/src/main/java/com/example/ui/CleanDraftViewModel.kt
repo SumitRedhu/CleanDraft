@@ -13,6 +13,7 @@ import com.example.data.local.CleanDraftRepository
 import com.example.data.local.DocumentEntity
 import com.example.data.local.PrivacyPreferences
 import com.example.data.local.SignatureEntity
+import com.example.data.local.VaultTranscriptCipher
 import com.example.data.local.WorkspacePathGuard
 import com.example.pdf.CompressionPreset
 import com.example.pdf.ExportImageFormat
@@ -58,7 +59,8 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
     private val repository = CleanDraftRepository(
         documentDao = database.documentDao(),
         signatureDao = database.signatureDao(),
-        filesDir = application.filesDir
+        filesDir = application.filesDir,
+        transcriptCipher = VaultTranscriptCipher()
     )
     private val privacyPrefs = PrivacyPreferences(application)
     private val pdfEngine = PdfEngine(application)
@@ -133,13 +135,24 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
+    private fun purgeSensitiveSessionCaches() {
+        bitmapCache.evictAll()
+        pageTextCache.evictAll()
+        ClipboardPrivacyHelper.clearSensitiveClipIfStillOurs(getApplication())
+        viewModelScope.launch(Dispatchers.IO) {
+            val cache = getApplication<Application>().cacheDir
+            File(cache, "pdf_tmp").deleteRecursively()
+            File(cache, "exports").deleteRecursively()
+        }
+    }
+
     fun setAppUnlocked(unlocked: Boolean) {
         if (unlocked) {
             systemFlowLockPolicy.clearSystemFlowActive()
         } else {
-            // Explicitly ending the session also clears any sensitive text
-            // we placed on the clipboard — it must not outlive the vault.
-            ClipboardPrivacyHelper.clearSensitiveClipIfStillOurs(getApplication())
+            // Explicitly ending the session clears sensitive clipboard text,
+            // in-memory caches, and any leftover decrypted temp files on disk.
+            purgeSensitiveSessionCaches()
         }
         localState.update {
             if (unlocked) {
@@ -171,6 +184,7 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
             biometricLockEnabled = uiState.value.privacySettings.biometricLockEnabled
         )
         if (shouldLock) {
+            purgeSensitiveSessionCaches()
             localState.update(::lockAppState)
         }
     }
@@ -180,6 +194,7 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
             biometricLockEnabled = uiState.value.privacySettings.biometricLockEnabled
         )
         if (shouldLock) {
+            purgeSensitiveSessionCaches()
             localState.update(::lockAppState)
         }
     }
@@ -187,6 +202,12 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
     fun setStripMetadataDefault(enabled: Boolean) {
         viewModelScope.launch {
             privacyPrefs.setStripMetadataOnExportDefault(enabled)
+        }
+    }
+
+    fun setStripActiveContentDefault(enabled: Boolean) {
+        viewModelScope.launch {
+            privacyPrefs.setStripActiveContentOnExportDefault(enabled)
         }
     }
 
@@ -1564,7 +1585,9 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         val path = localState.value.pendingExportFilePath
         val isEnc = localState.value.pendingExportIsEncrypted
         val deleteDocId = localState.value.pendingExportDeleteDocId
-        val stripDefault = uiState.value.privacySettings.stripMetadataOnExportDefault
+        val stripMetadata = uiState.value.privacySettings.stripMetadataOnExportDefault
+        val stripActive = uiState.value.privacySettings.stripActiveContentOnExportDefault
+        val shouldSanitizeExport = (stripMetadata || stripActive) && !isEnc
         localState.update {
             it.copy(
                 pendingExportFilePath = null,
@@ -1577,8 +1600,12 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             var tempClean: File? = null
             try {
-                val source = if (stripDefault && !isEnc) {
-                    proToolsEngine.createScrubbedExportTempCopy(File(path)).also { tempClean = it }
+                val source = if (shouldSanitizeExport) {
+                    proToolsEngine.createScrubbedExportTempCopy(
+                        inputFile = File(path),
+                        stripMetadata = stripMetadata,
+                        stripScriptsAndLinks = stripActive
+                    ).also { tempClean = it }
                 } else {
                     File(path)
                 }
@@ -1614,7 +1641,8 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                         },
                         statusBannerMessage = when {
                             removedWorkingCopy -> "Exported clean PDF and removed local working copy."
-                            stripDefault && !isEnc -> "Exported clean PDF (identifying metadata stripped)."
+                            shouldSanitizeExport && stripActive -> "Exported sanitized PDF (metadata & scripts stripped, forms flattened)."
+                            shouldSanitizeExport -> "Exported clean PDF (identifying metadata stripped)."
                             else -> "PDF saved to selected folder."
                         }
                     )
@@ -1814,21 +1842,27 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
 
     fun prepareAndSharePdf(document: DocumentEntity, onIntentReady: (Intent) -> Unit) {
         viewModelScope.launch {
-            val stripDefault = uiState.value.privacySettings.stripMetadataOnExportDefault
+            val stripMetadata = uiState.value.privacySettings.stripMetadataOnExportDefault
+            val stripActive = uiState.value.privacySettings.stripActiveContentOnExportDefault
+            val shouldSanitizeShare = (stripMetadata || stripActive) && !document.isEncrypted
             try {
                 val shareIntent = withContext(Dispatchers.IO) {
                     val sourceFile = File(document.filePath)
                     if (!sourceFile.exists()) {
                         throw IllegalStateException("Document file not found on device.")
                     }
-                    if (stripDefault && !document.isEncrypted) {
+                    if (shouldSanitizeShare) {
                         val exportsDir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
                         pruneOldTempFiles(exportsDir)
                         val cleanName = WorkspacePathGuard.sanitizeFileName(document.title, fallback = "CleanDraft_Doc")
                         val shareFile = File(exportsDir, "${cleanName}_clean_${WorkspacePathGuard.nextUniqueSuffix()}.pdf")
                         var temp: File? = null
                         try {
-                            temp = proToolsEngine.createScrubbedExportTempCopy(sourceFile)
+                            temp = proToolsEngine.createScrubbedExportTempCopy(
+                                inputFile = sourceFile,
+                                stripMetadata = stripMetadata,
+                                stripScriptsAndLinks = stripActive
+                            )
                             temp.copyTo(shareFile, overwrite = true)
                         } catch (t: Throwable) {
                             runCatching { shareFile.delete() }
@@ -1877,7 +1911,12 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                                     put("status", d.status)
                                     put("isEncrypted", d.isEncrypted)
                                     put("isSigned", d.isSigned)
-                                    put("extractedText", d.extractedText)
+                                    if (d.isEncrypted) {
+                                        put("extractedText", "")
+                                        put("ocrTextOmittedForEncryptedDoc", d.hasOcrText)
+                                    } else {
+                                        put("extractedText", d.extractedText)
+                                    }
                                     put("updatedAt", d.updatedAt)
                                 })
                             }

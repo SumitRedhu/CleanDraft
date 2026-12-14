@@ -18,6 +18,8 @@ import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory
+import com.tom_roush.pdfbox.pdmodel.interactive.form.PDAcroForm
+import com.tom_roush.pdfbox.pdmodel.interactive.form.PDTextField
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -264,5 +266,41 @@ class PdfProcessingFixesTest {
             assertTrue(doc.documentInformation.title.isNullOrBlank())
         }
         assertTrue(!result.document.isEncrypted)
+    }
+
+    @Test
+    fun `metadata-only export scrub preserves AcroForm fields while flattening mode strips them`() = runBlocking {
+        val formPdf = File(tempDir, "form_source.pdf")
+        PDDocument().use { doc ->
+            val page = PDPage(PDRectangle(400f, 400f))
+            doc.addPage(page)
+            doc.documentInformation.author = "Alice"
+            val acroForm = PDAcroForm(doc)
+            doc.documentCatalog.acroForm = acroForm
+            val field = PDTextField(acroForm).apply { partialName = "full_name" }
+            acroForm.fields.add(field)
+            doc.save(formPdf)
+        }
+
+        val metadataOnlyCopy = proToolsEngine.createScrubbedExportTempCopy(
+            inputFile = formPdf,
+            stripMetadata = true,
+            stripScriptsAndLinks = false
+        )
+        PDDocument.load(metadataOnlyCopy).use { doc ->
+            assertTrue(doc.documentInformation.author.isNullOrBlank())
+            assertTrue("AcroForm must remain intact", doc.documentCatalog.acroForm != null)
+            assertEquals(1, doc.documentCatalog.acroForm.fields.size)
+        }
+
+        val flattenedCopy = proToolsEngine.createScrubbedExportTempCopy(
+            inputFile = formPdf,
+            stripMetadata = true,
+            stripScriptsAndLinks = true
+        )
+        PDDocument.load(flattenedCopy).use { doc ->
+            assertTrue(doc.documentInformation.author.isNullOrBlank())
+            assertTrue("AcroForm must be removed when stripScriptsAndLinks=true", doc.documentCatalog.acroForm == null)
+        }
     }
 }

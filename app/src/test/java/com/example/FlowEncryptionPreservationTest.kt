@@ -133,7 +133,8 @@ class FlowEncryptionPreservationTest {
         }
         PDDocument.load(file, PW).use { doc ->
             assertEquals(expectedPages, doc.numberOfPages)
-            assertEquals(128, doc.encryption.length)
+            assertEquals(256, doc.encryption.length)
+            assertTrue("encryption must use AESV2/AESV3 (version >= 4)", doc.encryption.version >= 4)
         }
     }
 

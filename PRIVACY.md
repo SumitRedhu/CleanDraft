@@ -2,7 +2,7 @@
 
 **Last updated:** December 13, 2026  
 **Developer:** Sumit Redhu (`SumitRedhu/CleanDraft`)  
-**Application ID:** `com.aistudio.cleandraft.mrxkpz`
+**Application ID:** `com.sumitredhu.cleandraft`
 
 ## Overview
 

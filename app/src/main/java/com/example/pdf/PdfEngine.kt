@@ -710,7 +710,8 @@ class PdfEngine(private val context: Context) {
                     setCanModifyAnnotations(false)
                 }
                 val spp = StandardProtectionPolicy(userPassword, userPassword, ap).apply {
-                    encryptionKeyLength = 128
+                    encryptionKeyLength = 256
+                    isPreferAES = true
                     permissions = ap
                 }
                 doc.protect(spp)

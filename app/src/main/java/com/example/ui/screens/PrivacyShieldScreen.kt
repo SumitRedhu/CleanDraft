@@ -182,7 +182,7 @@ fun PrivacyShieldScreen(
                             Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                                 Text("Strip Identifying Metadata on Export", style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    "Default ON: Removes Author, Creator, Producer, Keywords & XMP tracking blocks when saving or sharing. Downside: removes original creation/mod dates—toggle off for legal/archival trails.",
+                                    "Default ON: Removes Author, Creator, Producer, Keywords, Dates & XMP tracking blocks when saving or sharing while keeping fillable forms intact.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -191,6 +191,26 @@ fun PrivacyShieldScreen(
                                 checked = uiState.privacySettings.stripMetadataOnExportDefault,
                                 onCheckedChange = viewModel::setStripMetadataDefault,
                                 modifier = Modifier.testTag("toggle_strip_metadata")
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text("Flatten Forms & Strip Scripts/Links on Export", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Default OFF: Preserves interactive AcroForm fields and links. Turn ON to flatten forms and strip JavaScript, OpenActions, and link annotations when exporting.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = uiState.privacySettings.stripActiveContentOnExportDefault,
+                                onCheckedChange = viewModel::setStripActiveContentDefault,
+                                modifier = Modifier.testTag("toggle_strip_active_content")
                             )
                         }
 

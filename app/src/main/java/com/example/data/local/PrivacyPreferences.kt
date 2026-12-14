@@ -15,6 +15,7 @@ private val Context.privacyDataStore: DataStore<Preferences> by preferencesDataS
 
 data class PrivacySettings(
     val stripMetadataOnExportDefault: Boolean = true,
+    val stripActiveContentOnExportDefault: Boolean = false,
     val biometricLockEnabled: Boolean = false,
     val flagSecureEnabled: Boolean = false
 )
@@ -23,6 +24,7 @@ class PrivacyPreferences(private val context: Context) {
 
     private object Keys {
         val STRIP_METADATA_DEFAULT = booleanPreferencesKey("strip_metadata_on_export_default")
+        val STRIP_ACTIVE_CONTENT_DEFAULT = booleanPreferencesKey("strip_active_content_on_export_default")
         val BIOMETRIC_LOCK_ENABLED = booleanPreferencesKey("biometric_lock_enabled")
         val FLAG_SECURE_ENABLED = booleanPreferencesKey("flag_secure_enabled")
     }
@@ -30,6 +32,7 @@ class PrivacyPreferences(private val context: Context) {
     val settings: Flow<PrivacySettings> = context.privacyDataStore.data.map { prefs ->
         PrivacySettings(
             stripMetadataOnExportDefault = prefs[Keys.STRIP_METADATA_DEFAULT] ?: true,
+            stripActiveContentOnExportDefault = prefs[Keys.STRIP_ACTIVE_CONTENT_DEFAULT] ?: false,
             biometricLockEnabled = prefs[Keys.BIOMETRIC_LOCK_ENABLED] ?: false,
             flagSecureEnabled = prefs[Keys.FLAG_SECURE_ENABLED] ?: false
         )
@@ -38,6 +41,12 @@ class PrivacyPreferences(private val context: Context) {
     suspend fun setStripMetadataOnExportDefault(enabled: Boolean) {
         context.privacyDataStore.edit { prefs ->
             prefs[Keys.STRIP_METADATA_DEFAULT] = enabled
+        }
+    }
+
+    suspend fun setStripActiveContentOnExportDefault(enabled: Boolean) {
+        context.privacyDataStore.edit { prefs ->
+            prefs[Keys.STRIP_ACTIVE_CONTENT_DEFAULT] = enabled
         }
     }
 

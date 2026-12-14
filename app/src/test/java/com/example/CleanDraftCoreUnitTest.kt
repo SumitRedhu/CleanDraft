@@ -1,9 +1,15 @@
 package com.example
 
+import com.example.data.local.CleanDraftRepository
+import com.example.data.local.DocumentDao
 import com.example.data.local.DocumentEntity
+import com.example.data.local.SignatureDao
+import com.example.data.local.SignatureEntity
+import com.example.data.local.VaultTranscriptCipher
 import com.example.data.local.WorkspacePathGuard
 import com.example.pdf.PdfBitmapSizer
 import com.example.pdf.PdfMetadataInfo
+import com.example.pdf.PdfProToolsEngine
 import com.example.pdf.PrivacyAuditSummary
 import com.example.pdf.SignatureStrokeCodec
 import com.example.pdf.UnicodePdfFontHelper
@@ -15,12 +21,18 @@ import com.example.ui.CleanDraftUiState
 import com.example.ui.DocumentFilter
 import com.example.ui.SystemFlowLockPolicy
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import javax.crypto.KeyGenerator
 
 class CleanDraftCoreUnitTest {
 
@@ -324,5 +336,95 @@ class CleanDraftCoreUnitTest {
 
         val hits = searchPageTexts(pages, "deliverables")
         assertEquals(listOf(2), hits.map { it.pageIndex })
+    }
+
+    @Test
+    fun `vault transcript cipher encrypts at rest, detects tampering, and keeps legacy rows readable`() {
+        val aesKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val cipher = VaultTranscriptCipher { aesKey }
+        val secret = "Confidential Aadhaar 2341 2341 2341 and Salary Rs 99,000"
+
+        val encrypted = cipher.encrypt(secret)
+        assertTrue(encrypted.startsWith("ENCv1:"))
+        assertFalse(encrypted.contains("Confidential"))
+        assertEquals(secret, cipher.decrypt(encrypted))
+
+        // Different random IV per encryption
+        assertNotEquals(encrypted, cipher.encrypt(secret))
+
+        // Tampered ciphertext fails GCM authentication instead of returning garbage
+        val tampered = encrypted.dropLast(2) + if (encrypted.endsWith("ff")) "00" else "ff"
+        assertEquals("", cipher.decrypt(tampered))
+
+        // Legacy unencrypted rows remain readable and empty stays empty
+        assertEquals("legacy plaintext", cipher.decrypt("legacy plaintext"))
+        assertEquals("", cipher.encrypt(""))
+        assertEquals("", cipher.decrypt(""))
+    }
+
+    @Test
+    fun `repository persists encrypted transcripts in dao while decrypting on read`() = runBlocking {
+        val aesKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val storedRows = MutableStateFlow<List<DocumentEntity>>(emptyList())
+        val fakeDocDao = object : DocumentDao {
+            override fun observeAllDocuments(): Flow<List<DocumentEntity>> = storedRows
+            override fun observeDocumentById(id: Long): Flow<DocumentEntity?> =
+                storedRows.map { list -> list.firstOrNull { it.id == id } }
+            override suspend fun getDocumentById(id: Long): DocumentEntity? =
+                storedRows.value.firstOrNull { it.id == id }
+            override suspend fun getAllDocumentsOnce(): List<DocumentEntity> = storedRows.value
+            override suspend fun insertDocument(document: DocumentEntity): Long {
+                val id = (storedRows.value.maxOfOrNull { it.id } ?: 0L) + 1L
+                storedRows.value = storedRows.value + document.copy(id = id)
+                return id
+            }
+            override suspend fun updateDocument(document: DocumentEntity) {
+                storedRows.value = storedRows.value.map { if (it.id == document.id) document else it }
+            }
+            override suspend fun deleteDocumentById(id: Long) {
+                storedRows.value = storedRows.value.filterNot { it.id == id }
+            }
+        }
+        val fakeSigDao = object : SignatureDao {
+            override fun observeAllSignatures(): Flow<List<SignatureEntity>> = MutableStateFlow(emptyList())
+            override suspend fun getAllSignaturesOnce(): List<SignatureEntity> = emptyList()
+            override suspend fun insertSignature(signature: SignatureEntity): Long = 1L
+            override suspend fun deleteSignatureById(id: Long) {}
+        }
+
+        val repo = CleanDraftRepository(fakeDocDao, fakeSigDao, transcriptCipher = VaultTranscriptCipher { aesKey })
+        val id = repo.saveDocument(
+            DocumentEntity(
+                title = "Tax_Return",
+                filePath = "/tmp/tax.pdf",
+                fileSizeBytes = 1024,
+                pageCount = 1,
+                sha256 = "abc123",
+                hasOcrText = true,
+                extractedText = "PAN ABCDE1234F Private Return"
+            )
+        )
+
+        // Raw SQLite/DAO row must contain ciphertext, never plaintext
+        val rawStored = storedRows.value.single()
+        assertTrue(rawStored.extractedText.startsWith("ENCv1:"))
+        assertFalse(rawStored.extractedText.contains("ABCDE1234F"))
+
+        // Repository reads must return decrypted text seamlessly
+        assertEquals("PAN ABCDE1234F Private Return", repo.getDocument(id)?.extractedText)
+        assertEquals("PAN ABCDE1234F Private Return", repo.documents.first().single().extractedText)
+    }
+
+    @Test
+    fun `pii detector catches verhoeff valid aadhaar and rejects invalid 12 digit numbers`() {
+        // Synthetic Verhoeff-valid 12-digit number starting with 2..9
+        assertTrue(PdfProToolsEngine.isValidVerhoeffAadhaar("2341 2341 2346"))
+        assertFalse(PdfProToolsEngine.isValidVerhoeffAadhaar("2341 2341 2348"))
+        assertFalse(PdfProToolsEngine.isValidVerhoeffAadhaar("1341 2341 2340")) // cannot start with 0 or 1
+
+        assertEquals("Aadhaar", PdfProToolsEngine.matchPiiCategoryLine("UID No: 2341 2341 2346"))
+        assertEquals(null, PdfProToolsEngine.matchPiiCategoryLine("Invoice #2341 2341 2348"))
+        assertEquals("Email", PdfProToolsEngine.matchPiiCategoryLine("Contact: alice@example.com"))
+        assertEquals("SSN", PdfProToolsEngine.matchPiiCategoryLine("Tax ID 123-45-6789"))
     }
 }
