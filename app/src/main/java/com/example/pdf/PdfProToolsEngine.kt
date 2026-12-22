@@ -193,6 +193,23 @@ data class SearchableOcrPdfResult(
     val preservedVectorPagesCount: Int
 )
 
+data class RedactionVerificationResult(
+    val outputTitle: String,
+    val redactedPagesCount: Int,
+    val highlightOnlyPagesCount: Int,
+    val redactedPagesRecoverableChars: Int,
+    val remainingPiiLinesOnUnredactedPages: Int,
+    val remainingPiiCategories: List<String> = emptyList()
+) {
+    val verifiedZeroRecoverableText: Boolean
+        get() = redactedPagesCount > 0 && redactedPagesRecoverableChars == 0
+}
+
+data class ApplyMarkupsWithVerificationResult(
+    val document: DocumentEntity,
+    val verification: RedactionVerificationResult
+)
+
 enum class ExportImageFormat(
     val label: String,
     val mimeType: String,
@@ -483,6 +500,65 @@ class PdfProToolsEngine(private val context: Context) {
         } catch (t: Throwable) {
             runCatching { tmp.delete() }
             throw t
+        }
+    }
+
+    suspend fun createRasterizedExportTempCopy(
+        inputFile: File,
+        password: String? = null
+    ): File = withContext(Dispatchers.IO) {
+        ensureInit()
+        val tmp = File(cacheTempDir, "paranoid_export_${System.nanoTime()}.pdf")
+        var tempDecrypted: File? = null
+        try {
+            val renderTarget = createDecryptedTempPdf(inputFile, password, cacheTempDir, prefix = "raster_")
+                ?.also { tempDecrypted = it }
+                ?: inputFile
+
+            ParcelFileDescriptor.open(renderTarget, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    if (renderer.pageCount <= 0) {
+                        throw IllegalStateException("PDF has 0 pages.")
+                    }
+                    PDDocument().use { outDoc ->
+                        for (idx in 0 until renderer.pageCount) {
+                            renderer.openPage(idx).use { rPage ->
+                                val bmpSize = PdfBitmapSizer.calculatePageRenderSize(
+                                    pageWidth = rPage.width,
+                                    pageHeight = rPage.height,
+                                    targetWidthPx = 1650
+                                )
+                                val bmp = Bitmap.createBitmap(
+                                    bmpSize.width,
+                                    bmpSize.height,
+                                    Bitmap.Config.ARGB_8888
+                                )
+                                try {
+                                    bmp.eraseColor(Color.WHITE)
+                                    rPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                    val pageRect = PDRectangle(rPage.width.toFloat(), rPage.height.toFloat())
+                                    val page = PDPage(pageRect)
+                                    outDoc.addPage(page)
+                                    val pdImg = JPEGFactory.createFromImage(outDoc, bmp, 0.90f)
+                                    PDPageContentStream(outDoc, page).use { cs ->
+                                        cs.drawImage(pdImg, 0f, 0f, pageRect.width, pageRect.height)
+                                    }
+                                } finally {
+                                    bmp.recycle()
+                                }
+                            }
+                        }
+                        outDoc.reapplyPasswordProtection(password)
+                        outDoc.save(tmp)
+                    }
+                }
+            }
+            tmp
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
+        } finally {
+            SecureFileWiper.secureDelete(tempDecrypted)
         }
     }
 
@@ -917,6 +993,83 @@ class PdfProToolsEngine(private val context: Context) {
         } catch (t: Throwable) {
             runCatching { destFile.delete() }
             throw t
+        }
+    }
+
+    suspend fun applyMarkupsWithVerification(
+        inputFile: File,
+        markups: List<PageMarkupBox>,
+        outputTitle: String,
+        password: String? = null
+    ): ApplyMarkupsWithVerificationResult = withContext(Dispatchers.IO) {
+        val docEntity = applyMarkups(
+            inputFile = inputFile,
+            markups = markups,
+            outputTitle = outputTitle,
+            password = password
+        )
+        val redactedPageIndices = markups
+            .filter { it.kind == MarkupKind.BLACKOUT }
+            .mapTo(mutableSetOf()) { it.pageIndex }
+        val highlightOnlyPageIndices = markups
+            .filter { it.kind == MarkupKind.HIGHLIGHT }
+            .mapTo(mutableSetOf()) { it.pageIndex } - redactedPageIndices
+
+        val verification = verifyRedactedPdfOutput(
+            outputFile = File(docEntity.filePath),
+            outputTitle = docEntity.title,
+            redactedPageIndices = redactedPageIndices,
+            highlightOnlyPageIndices = highlightOnlyPageIndices,
+            password = password
+        )
+        ApplyMarkupsWithVerificationResult(
+            document = docEntity,
+            verification = verification
+        )
+    }
+
+    internal suspend fun verifyRedactedPdfOutput(
+        outputFile: File,
+        outputTitle: String,
+        redactedPageIndices: Set<Int>,
+        highlightOnlyPageIndices: Set<Int> = emptySet(),
+        password: String? = null
+    ): RedactionVerificationResult = withContext(Dispatchers.IO) {
+        ensureInit()
+        loadPdfDocument(outputFile, password).use { doc ->
+            val stripper = PDFTextStripper()
+            var recoverableCharsOnRedactedPages = 0
+            var remainingPiiLines = 0
+            val piiCategories = linkedSetOf<String>()
+
+            for (pageIdx in 0 until doc.numberOfPages) {
+                val pageText = runCatching {
+                    stripper.startPage = pageIdx + 1
+                    stripper.endPage = pageIdx + 1
+                    stripper.getText(doc)
+                }.getOrDefault("")
+
+                if (pageIdx in redactedPageIndices) {
+                    recoverableCharsOnRedactedPages += pageText.count { !it.isWhitespace() }
+                } else {
+                    pageText.lineSequence().forEach { line ->
+                        val cat = matchPiiCategoryLine(line)
+                        if (cat != null) {
+                            remainingPiiLines++
+                            piiCategories.add(cat)
+                        }
+                    }
+                }
+            }
+
+            RedactionVerificationResult(
+                outputTitle = outputTitle,
+                redactedPagesCount = redactedPageIndices.count { it in 0 until doc.numberOfPages },
+                highlightOnlyPagesCount = highlightOnlyPageIndices.count { it in 0 until doc.numberOfPages },
+                redactedPagesRecoverableChars = recoverableCharsOnRedactedPages,
+                remainingPiiLinesOnUnredactedPages = remainingPiiLines,
+                remainingPiiCategories = piiCategories.toList()
+            )
         }
     }
 
@@ -1446,6 +1599,12 @@ class PdfProToolsEngine(private val context: Context) {
         private val SSN_REGEX = Regex("""\b\d{3}-\d{2}-\d{4}\b""")
         private val CARD_REGEX = Regex("""\b(?:\d{4}[\s-]?){3}\d{4}\b""")
         private val AADHAAR_REGEX = Regex("""\b[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}\b""")
+        private val GSTIN_REGEX = Regex("""\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b""")
+        private val PAN_REGEX = Regex("""\b[A-Z]{3}[ABCFGHLJPTF][A-Z]\d{4}[A-Z]\b""")
+        private val IFSC_REGEX = Regex("""\b[A-Z]{4}0[A-Z0-9]{6}\b""")
+        private val IBAN_REGEX = Regex("""\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b""")
+        private val MRZ_PASSPORT_LINE1_REGEX = Regex("""P<[A-Z]{3}[A-Z0-9<]{8,}""")
+        private val MRZ_PASSPORT_LINE2_REGEX = Regex("""\b[A-Z0-9<]{9}\d[A-Z]{3}\d{7}[MF<]\d{7}[A-Z0-9<]{6,}\b""")
 
         private val VERHOEFF_D = arrayOf(
             intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
@@ -1481,9 +1640,37 @@ class PdfProToolsEngine(private val context: Context) {
             return c == 0
         }
 
+        internal fun isValidIban(raw: String): Boolean {
+            val clean = raw.filter { !it.isWhitespace() }.uppercase(Locale.US)
+            if (clean.length !in 15..34) return false
+            if (!clean[0].isLetter() || !clean[1].isLetter() || !clean[2].isDigit() || !clean[3].isDigit()) {
+                return false
+            }
+            val rearranged = clean.substring(4) + clean.substring(0, 4)
+            var remainder = 0
+            for (ch in rearranged) {
+                when {
+                    ch in '0'..'9' -> remainder = (remainder * 10 + (ch - '0')) % 97
+                    ch in 'A'..'Z' -> {
+                        val value = ch - 'A' + 10
+                        remainder = (remainder * 100 + value) % 97
+                    }
+                    else -> return false
+                }
+            }
+            return remainder == 1
+        }
+
         internal fun matchPiiCategoryLine(lineText: String): String? {
+            val upper = lineText.uppercase(Locale.US)
             return when {
+                MRZ_PASSPORT_LINE1_REGEX.containsMatchIn(upper) ||
+                    MRZ_PASSPORT_LINE2_REGEX.containsMatchIn(upper) -> "Passport MRZ"
                 EMAIL_REGEX.containsMatchIn(lineText) -> "Email"
+                GSTIN_REGEX.containsMatchIn(upper) -> "GSTIN"
+                PAN_REGEX.containsMatchIn(upper) -> "PAN"
+                IFSC_REGEX.containsMatchIn(upper) -> "IFSC"
+                IBAN_REGEX.findAll(upper).any { isValidIban(it.value) } -> "IBAN"
                 SSN_REGEX.containsMatchIn(lineText) -> "SSN"
                 CARD_REGEX.containsMatchIn(lineText) -> "Card"
                 AADHAAR_REGEX.findAll(lineText).any { isValidVerhoeffAadhaar(it.value) } -> "Aadhaar"

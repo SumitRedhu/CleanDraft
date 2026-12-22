@@ -331,4 +331,41 @@ class PdfProcessingFixesTest {
             assertTrue(out.getPage(0).resources.fontNames.any())
         }
     }
+
+    @Test
+    fun `verifyRedactedPdfOutput proves zero text on flattened page and flags unredacted pii on untouched pages`() = runBlocking {
+        val mixedPdf = File(tempDir, "redacted_verify_sample.pdf")
+        PDDocument().use { doc ->
+            // Page 0: flattened bitmap-only page (simulating blackout redaction output)
+            val redactedPage = PDPage(PDRectangle(400f, 300f))
+            doc.addPage(redactedPage)
+            val pdImg = LosslessFactory.createFromImage(doc, opaqueArgbBitmap(200, 150))
+            PDPageContentStream(doc, redactedPage).use { cs ->
+                cs.drawImage(pdImg, 0f, 0f, 400f, 300f)
+            }
+
+            // Page 1: untouched vector page still containing PAN + IFSC
+            val untouchedPage = PDPage(PDRectangle.LETTER)
+            doc.addPage(untouchedPage)
+            PDPageContentStream(doc, untouchedPage).use { cs ->
+                cs.beginText()
+                cs.setFont(PDType1Font.HELVETICA, 12f)
+                cs.newLineAtOffset(50f, 700f)
+                cs.showText("Holder PAN ABCPE1234F Bank IFSC SBIN0001234")
+                cs.endText()
+            }
+            doc.save(mixedPdf)
+        }
+
+        val verification = proToolsEngine.verifyRedactedPdfOutput(
+            outputFile = mixedPdf,
+            outputTitle = "Redacted_Sample",
+            redactedPageIndices = setOf(0)
+        )
+        assertTrue(verification.verifiedZeroRecoverableText)
+        assertEquals(1, verification.redactedPagesCount)
+        assertEquals(0, verification.redactedPagesRecoverableChars)
+        assertEquals(1, verification.remainingPiiLinesOnUnredactedPages)
+        assertTrue(verification.remainingPiiCategories.contains("PAN"))
+    }
 }

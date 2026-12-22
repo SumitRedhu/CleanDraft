@@ -6,6 +6,7 @@ import com.example.data.local.PrivacySettings
 import com.example.data.local.SignatureEntity
 import com.example.pdf.PhotoPrivacyInspection
 import com.example.pdf.PrivacyAuditSummary
+import com.example.pdf.RedactionVerificationResult
 import com.example.pdf.Sha256FileCheck
 
 enum class StudioTab(val label: String) {
@@ -62,7 +63,8 @@ data class CleanDraftUiState(
     val photoScrubInspections: List<PhotoPrivacyInspection> = emptyList(),
     val incomingChoiceImageUris: List<String> = emptyList(),
     val sha256FileCheck: Sha256FileCheck? = null,
-    val lastPrivacyAudit: PrivacyAuditSummary? = null
+    val lastPrivacyAudit: PrivacyAuditSummary? = null,
+    val lastRedactionVerification: RedactionVerificationResult? = null
 ) {
     val filteredDocuments: List<DocumentEntity>
         get() {

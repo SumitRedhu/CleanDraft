@@ -65,10 +65,15 @@ jobs:
       - name: Unit tests
         run: ./gradlew :app:testDebugUnitTest
 
-      - name: Upload test reports on failure
+      - name: Android Lint
+        run: ./gradlew :app:lintDebug
+
+      - name: Upload test and lint reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: test-reports
-          path: app/build/reports/tests/
+          name: ci-reports
+          path: |
+            app/build/reports/tests/
+            app/build/reports/lint-results-debug.html
           if-no-files-found: ignore

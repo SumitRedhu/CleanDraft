@@ -51,6 +51,7 @@ import com.example.pdf.PdfFormFieldType
 import com.example.pdf.PdfFormFillValue
 import com.example.pdf.PdfMetadataInfo
 import com.example.pdf.PrivacyAuditSummary
+import com.example.pdf.RedactionVerificationResult
 import com.example.pdf.StampConfig
 import com.example.ui.CleanDraftViewModel
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -756,6 +757,87 @@ fun PrivacyAuditSummaryDialog(
             Button(
                 onClick = onDismiss,
                 modifier = Modifier.testTag("dismiss_privacy_audit_button")
+            ) {
+                Text("Done")
+            }
+        }
+    )
+}
+
+@Composable
+fun RedactionVerificationDialog(
+    verification: RedactionVerificationResult,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                if (verification.verifiedZeroRecoverableText) {
+                    "Redaction Verified"
+                } else {
+                    "Redaction Saved — Check Summary"
+                }
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = if (verification.verifiedZeroRecoverableText) {
+                        "Verified: 0 recoverable text fragments remain on ${verification.redactedPagesCount} blackout-flattened page(s) in \"${verification.outputTitle}.pdf\"."
+                    } else {
+                        "Saved \"${verification.outputTitle}.pdf\". Re-check unredacted text extraction summary below."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (verification.verifiedZeroRecoverableText) {
+                        MaterialTheme.colorScheme.tertiary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        MetadataRow("Redacted Pages", "${verification.redactedPagesCount} flattened")
+                        MetadataRow(
+                            "Recoverable Text",
+                            "${verification.redactedPagesRecoverableChars} chars"
+                        )
+                        if (verification.highlightOnlyPagesCount > 0) {
+                            MetadataRow(
+                                "Highlight Pages",
+                                "${verification.highlightOnlyPagesCount} (vector kept)"
+                            )
+                        }
+                        MetadataRow(
+                            "Other Pages PII",
+                            if (verification.remainingPiiLinesOnUnredactedPages == 0) {
+                                "0 lines detected"
+                            } else {
+                                "${verification.remainingPiiLinesOnUnredactedPages} (${verification.remainingPiiCategories.joinToString()})"
+                            }
+                        )
+                    }
+                }
+                if (verification.remainingPiiLinesOnUnredactedPages > 0) {
+                    Text(
+                        text = "Tip: Additional PII patterns were found on untouched pages. Review before sharing.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("dismiss_redaction_verification_button")
             ) {
                 Text("Done")
             }

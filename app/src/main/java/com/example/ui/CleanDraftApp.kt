@@ -82,6 +82,7 @@ import com.example.ui.screens.OcrExtractScreen
 import com.example.ui.screens.PhotoExifScrubberDialog
 import com.example.ui.screens.PrivacyAuditSummaryDialog
 import com.example.ui.screens.PrivacyShieldScreen
+import com.example.ui.screens.RedactionVerificationDialog
 import com.example.ui.screens.SavedSignaturesScreen
 import com.example.ui.screens.ScanFilterOptionsDialog
 import com.example.ui.screens.SignDocumentScreen
@@ -732,6 +733,14 @@ fun CleanDraftApp(
             PrivacyAuditSummaryDialog(
                 audit = auditSummary,
                 onDismiss = { viewModel.dismissPrivacyAudit() }
+            )
+        }
+
+        val redactionVerification = uiState.lastRedactionVerification
+        if (redactionVerification != null) {
+            RedactionVerificationDialog(
+                verification = redactionVerification,
+                onDismiss = { viewModel.dismissRedactionVerification() }
             )
         }
     }

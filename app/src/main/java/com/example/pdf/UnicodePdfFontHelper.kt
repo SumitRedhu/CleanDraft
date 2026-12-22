@@ -1,5 +1,6 @@
 package com.example.pdf
 
+import android.annotation.SuppressLint
 import android.content.Context
 import androidx.annotation.FontRes
 import com.example.R
@@ -10,6 +11,7 @@ import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 
 internal object UnicodePdfFontHelper {
 
+    @SuppressLint("ResourceType")
     fun loadFontOrFallback(
         context: Context,
         document: PDDocument,

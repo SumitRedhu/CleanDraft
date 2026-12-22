@@ -250,6 +250,21 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun setParanoidRasterExportDefault(enabled: Boolean) {
+        viewModelScope.launch {
+            privacyPrefs.setParanoidRasterExportDefault(enabled)
+            localState.update {
+                it.copy(
+                    statusBannerMessage = if (enabled) {
+                        "Paranoid raster export enabled — unencrypted PDFs will flatten to static page images on export/share."
+                    } else {
+                        "Paranoid raster export disabled."
+                    }
+                )
+            }
+        }
+    }
+
     fun setBiometricLockEnabled(enabled: Boolean) {
         viewModelScope.launch {
             privacyPrefs.setBiometricLockEnabled(enabled)
@@ -1077,6 +1092,10 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         localState.update { it.copy(lastPrivacyAudit = null) }
     }
 
+    fun dismissRedactionVerification() {
+        localState.update { it.copy(lastRedactionVerification = null) }
+    }
+
     fun scrubDocumentMetadata(
         document: DocumentEntity,
         outputTitle: String,
@@ -1157,23 +1176,34 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         markups: List<PageMarkupBox>,
         outputTitle: String
     ) {
+        val hasRedactions = markups.any { it.kind == MarkupKind.BLACKOUT }
         launchBusy(
-            busyMessage = "Applying permanent redactions & markups...",
+            busyMessage = if (hasRedactions) {
+                "Burning permanent redactions & verifying output..."
+            } else {
+                "Applying highlights to PDF..."
+            },
             defaultErrorMessage = "Markup failed."
         ) {
             val password = localState.value.unlockedPasswords[document.id]
-            val updated = proToolsEngine.applyMarkups(
+            val result = proToolsEngine.applyMarkupsWithVerification(
                 inputFile = File(document.filePath),
                 markups = markups,
                 outputTitle = outputTitle,
                 password = password
             )
-            val newId = repository.saveDocument(updated)
+            val newId = repository.saveDocument(result.document)
             BusyOutcome {
                 it.copy(
                     activeEditor = ActiveEditorScreen.Viewer(newId),
-                    statusBannerMessage = "Saved ${updated.title}.pdf with flattened redactions" +
-                        encryptionPreservedSuffix(password)
+                    lastRedactionVerification = if (hasRedactions) result.verification else null,
+                    statusBannerMessage = when {
+                        hasRedactions && password != null ->
+                            "Saved ${result.document.title}.pdf — AES-256 protection preserved."
+                        !hasRedactions ->
+                            "Saved ${result.document.title}.pdf with highlights" + encryptionPreservedSuffix(password)
+                        else -> null
+                    }
                 )
             }
         }
@@ -1384,7 +1414,8 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         val deleteDocId = localState.value.pendingExportDeleteDocId
         val stripMetadata = uiState.value.privacySettings.stripMetadataOnExportDefault
         val stripActive = uiState.value.privacySettings.stripActiveContentOnExportDefault
-        val shouldSanitizeExport = (stripMetadata || stripActive) && !isEnc
+        val paranoidRaster = uiState.value.privacySettings.paranoidRasterExportDefault
+        val shouldSanitizeExport = (stripMetadata || stripActive || paranoidRaster) && !isEnc
         localState.update {
             it.copy(
                 pendingExportFilePath = null,
@@ -1397,14 +1428,15 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             var tempClean: File? = null
             try {
-                val source = if (shouldSanitizeExport) {
-                    proToolsEngine.createScrubbedExportTempCopy(
+                val source = when {
+                    paranoidRaster && !isEnc -> proToolsEngine.createRasterizedExportTempCopy(File(path))
+                        .also { tempClean = it }
+                    shouldSanitizeExport -> proToolsEngine.createScrubbedExportTempCopy(
                         inputFile = File(path),
                         stripMetadata = stripMetadata,
                         stripScriptsAndLinks = stripActive
                     ).also { tempClean = it }
-                } else {
-                    File(path)
+                    else -> File(path)
                 }
                 pdfEngine.exportFileToUri(source, destUri)
 
@@ -1438,6 +1470,7 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                         },
                         statusBannerMessage = when {
                             removedWorkingCopy -> "Exported clean PDF and securely wiped local working copy."
+                            paranoidRaster && !isEnc -> "Exported paranoid rasterized PDF (all pages flattened to static images)."
                             shouldSanitizeExport && stripActive -> "Exported sanitized PDF (metadata & scripts stripped, forms flattened)."
                             shouldSanitizeExport -> "Exported clean PDF (identifying metadata stripped)."
                             else -> "PDF saved to selected folder."
@@ -1610,7 +1643,8 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             val stripMetadata = uiState.value.privacySettings.stripMetadataOnExportDefault
             val stripActive = uiState.value.privacySettings.stripActiveContentOnExportDefault
-            val shouldSanitizeShare = (stripMetadata || stripActive) && !document.isEncrypted
+            val paranoidRaster = uiState.value.privacySettings.paranoidRasterExportDefault
+            val shouldSanitizeShare = (stripMetadata || stripActive || paranoidRaster) && !document.isEncrypted
             try {
                 val shareIntent = withContext(Dispatchers.IO) {
                     val sourceFile = File(document.filePath)
@@ -1624,11 +1658,15 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                         val shareFile = File(exportsDir, "${cleanName}_clean_${WorkspacePathGuard.nextUniqueSuffix()}.pdf")
                         var temp: File? = null
                         try {
-                            temp = proToolsEngine.createScrubbedExportTempCopy(
-                                inputFile = sourceFile,
-                                stripMetadata = stripMetadata,
-                                stripScriptsAndLinks = stripActive
-                            )
+                            temp = if (paranoidRaster) {
+                                proToolsEngine.createRasterizedExportTempCopy(inputFile = sourceFile)
+                            } else {
+                                proToolsEngine.createScrubbedExportTempCopy(
+                                    inputFile = sourceFile,
+                                    stripMetadata = stripMetadata,
+                                    stripScriptsAndLinks = stripActive
+                                )
+                            }
                             temp.copyTo(shareFile, overwrite = true)
                         } catch (t: Throwable) {
                             SecureFileWiper.secureDelete(shareFile)

@@ -433,6 +433,21 @@ class CleanDraftCoreUnitTest {
     }
 
     @Test
+    fun `pii detector identifies pan gstin ifsc valid iban and passport mrz while rejecting invalid iban`() {
+        assertEquals("PAN", PdfProToolsEngine.matchPiiCategoryLine("PAN: ABCPE1234F"))
+        assertEquals("GSTIN", PdfProToolsEngine.matchPiiCategoryLine("GSTIN 27ABCPE1234F1Z5"))
+        assertEquals("IFSC", PdfProToolsEngine.matchPiiCategoryLine("IFSC SBIN0001234"))
+        assertTrue(PdfProToolsEngine.isValidIban("DE89 3704 0044 0532 0130 00"))
+        assertFalse(PdfProToolsEngine.isValidIban("DE00 3704 0044 0532 0130 00"))
+        assertEquals("IBAN", PdfProToolsEngine.matchPiiCategoryLine("Account DE89 3704 0044 0532 0130 00"))
+        assertEquals(null, PdfProToolsEngine.matchPiiCategoryLine("Ref GB00 WEST 1234 5698 7654 32"))
+        assertEquals(
+            "Passport MRZ",
+            PdfProToolsEngine.matchPiiCategoryLine("P<INDDOE<<JANE<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<")
+        )
+    }
+
+    @Test
     fun `vault transcript cipher fails closed when keystore key is unavailable`() {
         val failingCipher = VaultTranscriptCipher { null }
         assertThrows(VaultCipherException::class.java) {

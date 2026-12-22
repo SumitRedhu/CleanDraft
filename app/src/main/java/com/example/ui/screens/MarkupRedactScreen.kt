@@ -301,7 +301,7 @@ fun MarkupRedactScreen(
                     onClick = {
                         scope.launch {
                             isScanningPii = true
-                            piiStatusText = "Scanning page ${pageIndex + 1} on-device for emails, phones, SSNs, Aadhaar & cards..."
+                            piiStatusText = "Scanning page ${pageIndex + 1} on-device for emails, phones, SSNs, Aadhaar, PAN/GSTIN/IFSC, IBAN, MRZ & cards..."
                             val res = viewModel.detectPiiOnPage(document, pageIndex)
                             isScanningPii = false
                             res.onSuccess { found ->

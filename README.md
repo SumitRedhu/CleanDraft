@@ -15,10 +15,10 @@ See [PRIVACY.md](PRIVACY.md) for the full Privacy Policy used for Google Play di
 
 - **Merge & split** — combine PDFs or split into chunks, with a share-sheet merge queue
 - **Page tools** — reorder, rotate and extract pages
-- **Metadata scrub** — strip identifying metadata from documents
+- **Metadata scrub & Paranoid Raster Export** — strip identifying metadata, scripts, and links, or flatten every page to static images on export/share
 - **Compression** — per-image recompression, with the vector structure preserved
 - **Signing** — draw your signature; optional audit stamp with SHA-256 checksum
-- **Redaction & markups** — blackout redaction flattened to pixels, plus highlights
+- **Redaction, verification & markups** — blackout redaction flattened to pixels with automated post-save zero-text verification, plus highlights and on-device PII sweep (Email, Phone, SSN, Card, Aadhaar, PAN, GSTIN, IFSC, IBAN, Passport MRZ)
 - **Watermark & page numbers**
 - **Form filling** — interactive AcroForm fill, flattened or editable output
 - **On-device OCR** — turn scans into searchable PDFs using on-device text recognition

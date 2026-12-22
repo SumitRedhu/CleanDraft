@@ -223,7 +223,11 @@ class PdfEngine(private val context: Context) {
                             val page = PDPage(pageRect)
                             doc.addPage(page)
 
-                            val pdImage = JPEGFactory.createFromImage(doc, bitmap, 0.88f)
+                            val pdImage = if (filterMode == ScanFilterMode.BW_INK) {
+                                LosslessFactory.createFromImage(doc, bitmap)
+                            } else {
+                                JPEGFactory.createFromImage(doc, bitmap, 0.88f)
+                            }
                             val margin = 24f
                             val maxW = pageRect.width - margin * 2
                             val maxH = pageRect.height - margin * 2
@@ -920,6 +924,7 @@ class PdfEngine(private val context: Context) {
             }
         }
         val exportsDir = File(context.cacheDir, "exports").apply { if (!exists()) mkdirs() }
+        SecureFileWiper.sweepStaleFiles(exportsDir, maxAgeMs = 15L * 60L * 1000L)
         val safeTitle = WorkspacePathGuard.sanitizeFileName(title, fallback = "OCR_Transcript", maxLen = 40)
         val outFile = File(exportsDir, "${safeTitle}_OCR_${WorkspacePathGuard.nextUniqueSuffix()}.txt")
         try {

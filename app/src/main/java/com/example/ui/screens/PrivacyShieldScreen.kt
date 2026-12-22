@@ -223,6 +223,26 @@ fun PrivacyShieldScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text("Paranoid Rasterize Export", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Share-safe mode (Default OFF): Flattens every page of unencrypted PDFs into static bitmap images on save/share, destroying hidden layers, JS, links, metadata & selectable text.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = uiState.privacySettings.paranoidRasterExportDefault,
+                                onCheckedChange = viewModel::setParanoidRasterExportDefault,
+                                modifier = Modifier.testTag("toggle_paranoid_raster_export")
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                                 Text("Biometric / Device PIN App Lock", style = MaterialTheme.typography.titleSmall)
                                 Text(
                                     if (canUseBiometrics) {
