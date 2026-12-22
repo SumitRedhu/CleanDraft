@@ -1041,7 +1041,7 @@ class PdfProToolsEngine(private val context: Context) {
             val stripper = PDFTextStripper()
             var recoverableCharsOnRedactedPages = 0
             var remainingPiiLines = 0
-            val piiCategories = linkedsetOf<String>()
+            val piiCategories = linkedSetOf<String>()
 
             for (pageIdx in 0 until doc.numberOfPages) {
                 val pageText = runCatching {
