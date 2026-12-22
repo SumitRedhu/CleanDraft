@@ -2,7 +2,7 @@
 
 All notable changes to CleanDraft are documented in this file.
 
-## [Unreleased]
+## [v1.1.0]
 
 ### Added
 - **Redaction Verification Report:** After applying blackout redactions, CleanDraft re-inspects the saved output PDF to prove zero recoverable text fragments remain on redacted pages and warns if additional PII patterns remain on untouched pages.
@@ -11,11 +11,12 @@ All notable changes to CleanDraft are documented in this file.
 - **CI Lint & Dependabot:** Added Android Lint gate to CI and weekly Gradle / GitHub Actions dependency monitoring.
 
 ### Changed & Hardened
+- Bumped Compose BOM to 2026.12.00 (Compose UI 1.13.1, Material3 1.5.0) and raised compileSdk to 37.1 as the new artifacts require; CI now surfaces Gradle build errors as GitHub annotations.
 - Switched `applicationId` to `com.sumitredhu.cleandraft`, enabled release R8 code shrinking + resource shrinking (`isMinifyEnabled = true`, `isShrinkResources = true`), and removed unused Firebase/secrets plugins and dead template catalog entries.
 - Upgraded PDF password protection to **256-bit AES** (`encryptionKeyLength = 256`, `isPreferAES = true`) with a 6-character minimum passphrase and corrected UI encryption labels.
 - Encrypted OCR transcripts stored in Room using an app-bound Android Keystore AES-256-GCM key that fails closed instead of falling back to plaintext storage.
 - Added secure temp-file overwriting and aggressive stale-cache sweeping across decrypted preview/OCR/export directories.
-- Made `exportSearchableOcrPdf` preserve pages that already contain embedded vector text while running ML Kit OCR only on scanned/image pages.
+- Made `exportSearchableOcrPdf` preserve pages that already contain embedded vector text while running ML Kit OCR only on scanned/image pages, and kept all-digital PDFs entirely off the ML Kit / raster pipeline.
 - Omitted OCR transcripts by default in portable JSON backups with an explicit opt-in toggle.
 - Encoded `BW_INK` camera scans losslessly to prevent JPEG ringing artifacts around crisp monochrome ink.
 - Added [PRIVACY.md](PRIVACY.md).
