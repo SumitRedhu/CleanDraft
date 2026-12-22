@@ -294,13 +294,14 @@ fun MarkupRedactScreen(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 OutlinedButton(
                     onClick = {
                         scope.launch {
                             isScanningPii = true
-                            piiStatusText = "Scanning page ${pageIndex + 1} on-device for emails, phones, SSNs & cards..."
+                            piiStatusText = "Scanning page ${pageIndex + 1} on-device for emails, phones, SSNs, Aadhaar & cards..."
                             val res = viewModel.detectPiiOnPage(document, pageIndex)
                             isScanningPii = false
                             res.onSuccess { found ->
@@ -315,7 +316,7 @@ fun MarkupRedactScreen(
                             }
                         }
                     },
-                    enabled = !isScanningPii,
+                    enabled = !isScanningPii && !isFindingKeywords,
                     modifier = Modifier.weight(1f).testTag("scan_pii_button")
                 ) {
                     if (isScanningPii) {
@@ -323,8 +324,34 @@ fun MarkupRedactScreen(
                     } else {
                         Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
                     }
-                    Spacer(Modifier.width(6.dp))
-                    Text("Auto-Detect PII")
+                    Spacer(Modifier.width(5.dp))
+                    Text("Page PII", maxLines = 1)
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            isScanningPii = true
+                            piiStatusText = "Sweeping all $pageCount page(s) on-device for PII..."
+                            val res = viewModel.detectPiiAllPages(document)
+                            isScanningPii = false
+                            res.onSuccess { found ->
+                                if (found.isEmpty()) {
+                                    piiStatusText = "No common PII patterns found across $pageCount page(s)."
+                                } else {
+                                    boxes = boxes + found
+                                    val pagesHit = found.map { it.pageIndex }.distinct().size
+                                    piiStatusText = "Added ${found.size} PII blackout box(es) across $pagesHit page(s). Tap Apply below to burn redactions."
+                                }
+                            }.onFailure { err ->
+                                piiStatusText = err.message ?: "Whole-document PII sweep failed."
+                            }
+                        }
+                    },
+                    enabled = !isScanningPii && !isFindingKeywords,
+                    modifier = Modifier.weight(1f).testTag("scan_all_pii_button")
+                ) {
+                    Text("All Pages PII", maxLines = 1)
                 }
 
                 IconButton(

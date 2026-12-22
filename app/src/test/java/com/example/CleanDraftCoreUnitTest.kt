@@ -3,8 +3,10 @@ package com.example
 import com.example.data.local.CleanDraftRepository
 import com.example.data.local.DocumentDao
 import com.example.data.local.DocumentEntity
+import com.example.data.local.SecureFileWiper
 import com.example.data.local.SignatureDao
 import com.example.data.local.SignatureEntity
+import com.example.data.local.VaultCipherException
 import com.example.data.local.VaultTranscriptCipher
 import com.example.data.local.WorkspacePathGuard
 import com.example.pdf.PdfBitmapSizer
@@ -18,6 +20,7 @@ import com.example.pdf.mergeSinglePageOcrTranscript
 import com.example.pdf.parseOcrPagesTranscript
 import com.example.pdf.searchPageTexts
 import com.example.ui.CleanDraftUiState
+import com.example.ui.CleanDraftViewModel
 import com.example.ui.DocumentFilter
 import com.example.ui.SystemFlowLockPolicy
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
@@ -29,6 +32,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -426,5 +430,88 @@ class CleanDraftCoreUnitTest {
         assertEquals(null, PdfProToolsEngine.matchPiiCategoryLine("Invoice #2341 2341 2348"))
         assertEquals("Email", PdfProToolsEngine.matchPiiCategoryLine("Contact: alice@example.com"))
         assertEquals("SSN", PdfProToolsEngine.matchPiiCategoryLine("Tax ID 123-45-6789"))
+    }
+
+    @Test
+    fun `vault transcript cipher fails closed when keystore key is unavailable`() {
+        val failingCipher = VaultTranscriptCipher { null }
+        assertThrows(VaultCipherException::class.java) {
+            failingCipher.encrypt("Top secret medical record")
+        }
+        assertEquals("", failingCipher.encrypt(""))
+    }
+
+    @Test
+    fun `secure file wiper deletes files and sweeps stale cache entries`() {
+        val dir = File(System.getProperty("java.io.tmpdir"), "cleandraft_wiper_test_${System.nanoTime()}").apply {
+            mkdirs()
+        }
+        try {
+            val staleFile = File(dir, "unlock_old.pdf").apply {
+                writeText("sensitive decrypted pdf bytes")
+                setLastModified(System.currentTimeMillis() - 60L * 60L * 1000L)
+            }
+            val freshFile = File(dir, "unlock_fresh.pdf").apply {
+                writeText("active")
+            }
+
+            SecureFileWiper.sweepStaleFiles(dir, maxAgeMs = 30L * 60L * 1000L)
+            assertFalse("Stale temp file must be wiped", staleFile.exists())
+            assertTrue("Fresh temp file should remain", freshFile.exists())
+
+            assertTrue(SecureFileWiper.secureDelete(freshFile))
+            assertFalse(freshFile.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `portable workspace manifest omits ocr transcripts unless explicitly opted in`() {
+        val docs = listOf(
+            DocumentEntity(
+                id = 1,
+                title = "Bank_Statement",
+                filePath = "/tmp/bank.pdf",
+                fileSizeBytes = 1234,
+                pageCount = 2,
+                sha256 = "hash1",
+                hasOcrText = true,
+                extractedText = "Account 99887766 Balance $4,200"
+            ),
+            DocumentEntity(
+                id = 2,
+                title = "Encrypted_Will",
+                filePath = "/tmp/will.pdf",
+                fileSizeBytes = 5678,
+                pageCount = 4,
+                sha256 = "hash2",
+                isEncrypted = true,
+                hasOcrText = true,
+                extractedText = "Beneficiary details"
+            )
+        )
+
+        val defaultJson = CleanDraftViewModel.buildPortableManifestJsonString(
+            docs = docs,
+            sigs = emptyList(),
+            includeOcrTranscripts = false,
+            exportedAt = 1000L
+        )
+        assertTrue(defaultJson.contains("\"ocrTranscriptsIncluded\": false"))
+        assertTrue(defaultJson.contains("\"ocrTextOmittedByDefault\": true"))
+        assertTrue(defaultJson.contains("\"ocrTextOmittedForEncryptedDoc\": true"))
+        assertFalse(defaultJson.contains("Account 99887766"))
+        assertFalse(defaultJson.contains("Beneficiary details"))
+
+        val optInJson = CleanDraftViewModel.buildPortableManifestJsonString(
+            docs = docs,
+            sigs = emptyList(),
+            includeOcrTranscripts = true,
+            exportedAt = 1000L
+        )
+        assertTrue(optInJson.contains("\"ocrTranscriptsIncluded\": true"))
+        assertTrue(optInJson.contains("Account 99887766 Balance \$4,200"))
+        assertFalse(optInJson.contains("Beneficiary details"))
     }
 }

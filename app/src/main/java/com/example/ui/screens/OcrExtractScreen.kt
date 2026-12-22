@@ -219,8 +219,14 @@ fun OcrExtractScreen(
                             .fillMaxWidth()
                             .testTag("export_searchable_pdf_button")
                     ) {
-                        Text("Save as Searchable PDF (Invisible OCR Layer)")
+                        Text("Save as Searchable PDF (OCR Scanned Pages)")
                     }
+
+                    Text(
+                        text = "Scanned pages receive an invisible searchable text layer; pages with existing digital text stay lossless.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
 
                     Text(
                         text = statusLabel,

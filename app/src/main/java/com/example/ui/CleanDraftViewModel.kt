@@ -12,7 +12,9 @@ import com.example.data.local.CleanDraftDatabase
 import com.example.data.local.CleanDraftRepository
 import com.example.data.local.DocumentEntity
 import com.example.data.local.PrivacyPreferences
+import com.example.data.local.SecureFileWiper
 import com.example.data.local.SignatureEntity
+import com.example.data.local.VaultCipherException
 import com.example.data.local.VaultTranscriptCipher
 import com.example.data.local.WorkspacePathGuard
 import com.example.pdf.CompressionPreset
@@ -39,6 +41,7 @@ import com.example.pdf.mergeSinglePageOcrTranscript
 import com.example.pdf.searchPageTexts
 import com.example.ui.components.ClipboardPrivacyHelper
 import com.example.ui.screens.formatSize
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -49,11 +52,14 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 
 class CleanDraftViewModel(application: Application) : AndroidViewModel(application) {
+
+    private class BusyOutcome(
+        val afterUpdate: () -> Unit = {},
+        val transform: (CleanDraftUiState) -> CleanDraftUiState = { it }
+    )
 
     private val database = CleanDraftDatabase.getInstance(application)
     private val repository = CleanDraftRepository(
@@ -87,9 +93,9 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         }
         viewModelScope.launch(Dispatchers.IO) {
             val cache = getApplication<Application>().cacheDir
-            File(cache, "pdf_tmp").deleteRecursively()
-            pruneOldTempFiles(File(cache, "exports"), maxAgeMs = 15L * 60L * 1000L)
-            pruneOldTempFiles(File(cache, "cam_scans"), maxAgeMs = 15L * 60L * 1000L)
+            SecureFileWiper.wipeDirectoryContents(File(cache, "pdf_tmp"))
+            SecureFileWiper.sweepStaleFiles(File(cache, "exports"), maxAgeMs = 15L * 60L * 1000L)
+            SecureFileWiper.sweepStaleFiles(File(cache, "cam_scans"), maxAgeMs = 15L * 60L * 1000L)
         }
     }
 
@@ -113,10 +119,52 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         initialValue = CleanDraftUiState()
     )
 
-    private fun lockAppState(state: CleanDraftUiState): CleanDraftUiState {
-        val protectedDocIds = uiState.value.documents
-            .filter { it.isEncrypted }
-            .mapTo(mutableSetOf()) { it.id } + state.unlockedPasswords.keys
+    private fun launchBusy(
+        busyMessage: String,
+        defaultErrorMessage: String,
+        onStart: (CleanDraftUiState) -> CleanDraftUiState = { it },
+        onFinally: suspend () -> Unit = {},
+        block: suspend () -> BusyOutcome
+    ) {
+        viewModelScope.launch {
+            localState.update { onStart(it).copy(isBusy = true, busyMessage = busyMessage) }
+            try {
+                val outcome = block()
+                localState.update { current ->
+                    outcome.transform(current.copy(isBusy = false, busyMessage = ""))
+                }
+                outcome.afterUpdate()
+            } catch (ce: CancellationException) {
+                localState.update { it.copy(isBusy = false, busyMessage = "") }
+                throw ce
+            } catch (e: Exception) {
+                localState.update {
+                    it.copy(
+                        isBusy = false,
+                        busyMessage = "",
+                        errorMessage = e.message ?: defaultErrorMessage
+                    )
+                }
+            } finally {
+                onFinally()
+            }
+        }
+    }
+
+    private suspend fun saveDocumentFailSafeTranscript(doc: DocumentEntity): Pair<Long, Boolean> {
+        return try {
+            repository.saveDocument(doc) to true
+        } catch (_: VaultCipherException) {
+            val id = repository.saveDocument(doc.copy(hasOcrText = false, extractedText = ""))
+            id to false
+        }
+    }
+
+    private fun lockAppState(
+        state: CleanDraftUiState,
+        encryptedDocIds: Set<Long>
+    ): CleanDraftUiState {
+        val protectedDocIds = encryptedDocIds + state.unlockedPasswords.keys
         val nextEditor = when (val ed = state.activeEditor) {
             is ActiveEditorScreen.SplitReorder ->
                 if (ed.documentId in protectedDocIds) ActiveEditorScreen.Viewer(ed.documentId) else ed
@@ -135,49 +183,38 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
+    private fun currentEncryptedDocIds(): Set<Long> =
+        uiState.value.documents.filter { it.isEncrypted }.mapTo(mutableSetOf()) { it.id }
+
     private fun purgeSensitiveSessionCaches() {
         bitmapCache.evictAll()
         pageTextCache.evictAll()
         ClipboardPrivacyHelper.clearSensitiveClipIfStillOurs(getApplication())
         viewModelScope.launch(Dispatchers.IO) {
             val cache = getApplication<Application>().cacheDir
-            File(cache, "pdf_tmp").deleteRecursively()
-            File(cache, "exports").deleteRecursively()
+            SecureFileWiper.wipeDirectoryContents(File(cache, "pdf_tmp"))
+            SecureFileWiper.wipeDirectoryContents(File(cache, "exports"))
         }
     }
 
     fun setAppUnlocked(unlocked: Boolean) {
         if (unlocked) {
             systemFlowLockPolicy.clearSystemFlowActive()
+            localState.update { it.copy(isAppUnlocked = true) }
         } else {
-            // Explicitly ending the session clears sensitive clipboard text,
-            // in-memory caches, and any leftover decrypted temp files on disk.
             purgeSensitiveSessionCaches()
-        }
-        localState.update {
-            if (unlocked) {
-                it.copy(isAppUnlocked = true)
-            } else {
-                lockAppState(it)
-            }
+            val encryptedIds = currentEncryptedDocIds()
+            localState.update { lockAppState(it, encryptedIds) }
         }
     }
 
-    fun markSystemFlowActive() {
-        systemFlowLockPolicy.markSystemFlowActive()
-    }
+    fun markSystemFlowActive() = systemFlowLockPolicy.markSystemFlowActive()
 
-    fun clearSystemFlowActive() {
-        systemFlowLockPolicy.clearSystemFlowActive()
-    }
+    fun clearSystemFlowActive() = systemFlowLockPolicy.clearSystemFlowActive()
 
-    fun onActivityPaused() {
-        systemFlowLockPolicy.onActivityPaused()
-    }
+    fun onActivityPaused() = systemFlowLockPolicy.onActivityPaused()
 
-    fun onActivityResumed() {
-        systemFlowLockPolicy.onActivityResumed()
-    }
+    fun onActivityResumed() = systemFlowLockPolicy.onActivityResumed()
 
     fun onAppBackgrounded() {
         val shouldLock = systemFlowLockPolicy.onAppBackgrounded(
@@ -185,7 +222,8 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         )
         if (shouldLock) {
             purgeSensitiveSessionCaches()
-            localState.update(::lockAppState)
+            val encryptedIds = currentEncryptedDocIds()
+            localState.update { lockAppState(it, encryptedIds) }
         }
     }
 
@@ -195,7 +233,8 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         )
         if (shouldLock) {
             purgeSensitiveSessionCaches()
-            localState.update(::lockAppState)
+            val encryptedIds = currentEncryptedDocIds()
+            localState.update { lockAppState(it, encryptedIds) }
         }
     }
 
@@ -291,45 +330,35 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
     fun batchScrubSelectedMetadata() {
         val selected = localState.value.selectedDocumentIds
         if (selected.isEmpty()) return
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Scrubbing metadata from ${selected.size} PDF(s)...") }
+        launchBusy(
+            busyMessage = "Scrubbing metadata from ${selected.size} PDF(s)...",
+            defaultErrorMessage = "Batch sanitize failed."
+        ) {
             var scrubbedCount = 0
             var skippedLocked = 0
-            try {
-                selected.forEach { docId ->
-                    val doc = repository.getDocument(docId) ?: return@forEach
-                    val pwd = localState.value.unlockedPasswords[doc.id]
-                    if (doc.isEncrypted && pwd == null) {
-                        skippedLocked++
-                        return@forEach
-                    }
-                    val clean = proToolsEngine.scrubMetadataToWorkspaceFile(
-                        inputFile = File(doc.filePath),
-                        outputTitle = "${doc.title}_Clean",
-                        preserveDates = false,
-                        stripScriptsAndLinks = true,
-                        password = pwd
-                    )
-                    repository.saveDocument(clean)
-                    scrubbedCount++
+            selected.forEach { docId ->
+                val doc = repository.getDocument(docId) ?: return@forEach
+                val pwd = localState.value.unlockedPasswords[doc.id]
+                if (doc.isEncrypted && pwd == null) {
+                    skippedLocked++
+                    return@forEach
                 }
-                val suffix = if (skippedLocked > 0) " ($skippedLocked locked skipped)" else ""
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        selectedDocumentIds = emptySet(),
-                        statusBannerMessage = "Sanitized $scrubbedCount PDF(s)$suffix."
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Batch sanitize failed."
-                    )
-                }
+                val clean = proToolsEngine.scrubMetadataToWorkspaceFile(
+                    inputFile = File(doc.filePath),
+                    outputTitle = "${doc.title}_Clean",
+                    preserveDates = false,
+                    stripScriptsAndLinks = true,
+                    password = pwd
+                )
+                repository.saveDocument(clean)
+                scrubbedCount++
+            }
+            val suffix = if (skippedLocked > 0) " ($skippedLocked locked skipped)" else ""
+            BusyOutcome { state ->
+                state.copy(
+                    selectedDocumentIds = emptySet(),
+                    statusBannerMessage = "Sanitized $scrubbedCount PDF(s)$suffix."
+                )
             }
         }
     }
@@ -337,46 +366,36 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
     fun batchCompressSelected(preset: CompressionPreset = CompressionPreset.BALANCED) {
         val selected = localState.value.selectedDocumentIds
         if (selected.isEmpty()) return
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Compressing ${selected.size} PDF(s)...") }
+        launchBusy(
+            busyMessage = "Compressing ${selected.size} PDF(s)...",
+            defaultErrorMessage = "Batch compress failed."
+        ) {
             var count = 0
             var totalSaved = 0L
             var skippedLocked = 0
-            try {
-                selected.forEach { docId ->
-                    val doc = repository.getDocument(docId) ?: return@forEach
-                    val pwd = localState.value.unlockedPasswords[doc.id]
-                    if (doc.isEncrypted && pwd == null) {
-                        skippedLocked++
-                        return@forEach
-                    }
-                    val result = proToolsEngine.compressPdf(
-                        inputFile = File(doc.filePath),
-                        preset = preset,
-                        outputTitle = "${doc.title}_Compressed",
-                        password = pwd
-                    )
-                    repository.saveDocument(result.document)
-                    totalSaved += (result.originalBytes - result.compressedBytes).coerceAtLeast(0L)
-                    count++
+            selected.forEach { docId ->
+                val doc = repository.getDocument(docId) ?: return@forEach
+                val pwd = localState.value.unlockedPasswords[doc.id]
+                if (doc.isEncrypted && pwd == null) {
+                    skippedLocked++
+                    return@forEach
                 }
-                val suffix = if (skippedLocked > 0) " ($skippedLocked locked skipped)" else ""
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        selectedDocumentIds = emptySet(),
-                        statusBannerMessage = "Compressed $count PDF(s) • saved ${formatSize(totalSaved)}$suffix."
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Batch compress failed."
-                    )
-                }
+                val result = proToolsEngine.compressPdf(
+                    inputFile = File(doc.filePath),
+                    preset = preset,
+                    outputTitle = "${doc.title}_Compressed",
+                    password = pwd
+                )
+                repository.saveDocument(result.document)
+                totalSaved += (result.originalBytes - result.compressedBytes).coerceAtLeast(0L)
+                count++
+            }
+            val suffix = if (skippedLocked > 0) " ($skippedLocked locked skipped)" else ""
+            BusyOutcome { state ->
+                state.copy(
+                    selectedDocumentIds = emptySet(),
+                    statusBannerMessage = "Compressed $count PDF(s) • saved ${formatSize(totalSaved)}$suffix."
+                )
             }
         }
     }
@@ -436,45 +455,33 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
     fun importPdfs(uris: List<Uri>, addToMergeQueue: Boolean = false) {
         val safeUris = filterSafeIncomingUris(uris)
         if (safeUris.isEmpty()) return
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Importing ${safeUris.size} PDF(s)...") }
-            try {
-                val importedIds = mutableListOf<Long>()
-                safeUris.forEach { uri ->
-                    val entity = pdfEngine.importPdfFromUri(uri)
-                    val id = repository.saveDocument(entity)
-                    importedIds.add(id)
-                }
-                localState.update { state ->
-                    state.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        statusBannerMessage = if (addToMergeQueue) {
-                            "Added ${importedIds.size} PDF(s) to Merge Queue."
-                        } else {
-                            "Imported ${importedIds.size} document(s) into workspace."
-                        },
-                        mergeQueueIds = if (addToMergeQueue) {
-                            (state.mergeQueueIds + importedIds).distinct()
-                        } else {
-                            state.mergeQueueIds
-                        },
-                        activeTab = if (addToMergeQueue) StudioTab.MERGE else state.activeTab,
-                        activeEditor = when {
-                            addToMergeQueue -> null
-                            importedIds.size == 1 -> ActiveEditorScreen.Viewer(importedIds.first())
-                            else -> state.activeEditor
-                        }
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Failed to import PDF."
-                    )
-                }
+        launchBusy(
+            busyMessage = "Importing ${safeUris.size} PDF(s)...",
+            defaultErrorMessage = "Failed to import PDF."
+        ) {
+            val importedIds = safeUris.map { uri ->
+                val entity = pdfEngine.importPdfFromUri(uri)
+                repository.saveDocument(entity)
+            }
+            BusyOutcome { state ->
+                state.copy(
+                    statusBannerMessage = if (addToMergeQueue) {
+                        "Added ${importedIds.size} PDF(s) to Merge Queue."
+                    } else {
+                        "Imported ${importedIds.size} document(s) into workspace."
+                    },
+                    mergeQueueIds = if (addToMergeQueue) {
+                        (state.mergeQueueIds + importedIds).distinct()
+                    } else {
+                        state.mergeQueueIds
+                    },
+                    activeTab = if (addToMergeQueue) StudioTab.MERGE else state.activeTab,
+                    activeEditor = when {
+                        addToMergeQueue -> null
+                        importedIds.size == 1 -> ActiveEditorScreen.Viewer(importedIds.first())
+                        else -> state.activeEditor
+                    }
+                )
             }
         }
     }
@@ -497,64 +504,34 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         filterMode: ScanFilterMode = ScanFilterMode.ORIGINAL
     ) {
         if (uris.isEmpty()) return
-        viewModelScope.launch {
-            localState.update {
-                it.copy(
-                    isBusy = true,
-                    busyMessage = "Converting ${uris.size} image(s) (${filterMode.label}, EXIF stripped)...",
-                    pendingScanImageUris = emptyList()
+        launchBusy(
+            busyMessage = "Converting ${uris.size} image(s) (${filterMode.label}, EXIF stripped)...",
+            defaultErrorMessage = "Image-to-PDF conversion failed.",
+            onStart = { it.copy(pendingScanImageUris = emptyList()) },
+            onFinally = { cleanupCameraScanFiles(uris) }
+        ) {
+            val doc = pdfEngine.createPdfFromImages(uris, title, filterMode)
+            val id = repository.saveDocument(doc)
+            BusyOutcome { state ->
+                state.copy(
+                    statusBannerMessage = "Created ${doc.title}.pdf (${doc.pageCount} pages, EXIF removed).",
+                    activeEditor = ActiveEditorScreen.Viewer(id)
                 )
-            }
-            try {
-                val doc = pdfEngine.createPdfFromImages(uris, title, filterMode)
-                val id = repository.saveDocument(doc)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        statusBannerMessage = "Created ${doc.title}.pdf (${doc.pageCount} pages, EXIF removed).",
-                        activeEditor = ActiveEditorScreen.Viewer(id)
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Image-to-PDF conversion failed."
-                    )
-                }
-            } finally {
-                cleanupCameraScanFiles(uris)
             }
         }
     }
 
     fun inspectPhotosForScrub(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Inspecting photo EXIF/GPS headers...") }
-            try {
-                val inspections = privacyToolsEngine.inspectPhotosForExif(uris)
-                if (inspections.isEmpty()) {
-                    throw IllegalStateException("No readable photos found.")
-                }
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        photoScrubInspections = inspections
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Unable to inspect photos."
-                    )
-                }
+        launchBusy(
+            busyMessage = "Inspecting photo EXIF/GPS headers...",
+            defaultErrorMessage = "Unable to inspect photos."
+        ) {
+            val inspections = privacyToolsEngine.inspectPhotosForExif(uris)
+            if (inspections.isEmpty()) {
+                throw IllegalStateException("No readable photos found.")
             }
+            BusyOutcome { state -> state.copy(photoScrubInspections = inspections) }
         }
     }
 
@@ -569,37 +546,27 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         val inspections = localState.value.photoScrubInspections
         if (inspections.isEmpty()) return
         val uris = inspections.map { Uri.parse(it.uriString) }
-        viewModelScope.launch {
-            localState.update {
-                it.copy(isBusy = true, busyMessage = "Scrubbing EXIF/GPS & re-encoding ${uris.size} photo(s)...")
+        launchBusy(
+            busyMessage = "Scrubbing EXIF/GPS & re-encoding ${uris.size} photo(s)...",
+            defaultErrorMessage = "Photo scrub failed."
+        ) {
+            val file = privacyToolsEngine.scrubPhotosToCleanOutput(uris, format, forShare = false)
+            val isZip = uris.size > 1
+            val suggestedName = if (isZip) {
+                "CleanDraft_Photos_Clean.zip"
+            } else {
+                val base = inspections.first().displayName.substringBeforeLast('.').ifBlank { "Clean_Photo" }
+                "${base}_clean.${format.extension}"
             }
-            try {
-                val file = privacyToolsEngine.scrubPhotosToCleanOutput(uris, format, forShare = false)
-                val isZip = uris.size > 1
-                val suggestedName = if (isZip) {
-                    "CleanDraft_Photos_Clean.zip"
-                } else {
-                    val base = inspections.first().displayName.substringBeforeLast('.').ifBlank { "Clean_Photo" }
-                    "${base}_clean.${format.extension}"
-                }
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
+            BusyOutcome(
+                transform = { state ->
+                    state.copy(
                         photoScrubInspections = emptyList(),
                         pendingBinaryExportFilePath = file.absolutePath
                     )
-                }
-                onReady(suggestedName, isZip, format)
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Photo scrub failed."
-                    )
-                }
-            }
+                },
+                afterUpdate = { onReady(suggestedName, isZip, format) }
+            )
         }
     }
 
@@ -610,66 +577,38 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         val inspections = localState.value.photoScrubInspections
         if (inspections.isEmpty()) return
         val uris = inspections.map { Uri.parse(it.uriString) }
-        viewModelScope.launch {
-            localState.update {
-                it.copy(isBusy = true, busyMessage = "Preparing EXIF-free photo(s) to share...")
+        launchBusy(
+            busyMessage = "Preparing EXIF-free photo(s) to share...",
+            defaultErrorMessage = "Unable to share clean photos."
+        ) {
+            val shareFile = privacyToolsEngine.scrubPhotosToCleanOutput(uris, format, forShare = true)
+            val uri = FileProvider.getUriForFile(
+                getApplication(),
+                "${getApplication<Application>().packageName}.fileprovider",
+                shareFile
+            )
+            val isZip = uris.size > 1
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = if (isZip) "application/zip" else format.mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, shareFile.name)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            try {
-                val shareFile = privacyToolsEngine.scrubPhotosToCleanOutput(uris, format, forShare = true)
-                val uri = FileProvider.getUriForFile(
-                    getApplication(),
-                    "${getApplication<Application>().packageName}.fileprovider",
-                    shareFile
-                )
-                val isZip = uris.size > 1
-                val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = if (isZip) "application/zip" else format.mimeType
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    putExtra(Intent.EXTRA_SUBJECT, shareFile.name)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        photoScrubInspections = emptyList()
-                    )
-                }
-                onIntentReady(intent)
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Unable to share clean photos."
-                    )
-                }
-            }
+            BusyOutcome(
+                transform = { it.copy(photoScrubInspections = emptyList()) },
+                afterUpdate = { onIntentReady(intent) }
+            )
         }
     }
 
     fun verifyLocalFileSha256(uri: Uri) {
         val safeUri = filterSafeIncomingUris(listOf(uri)).firstOrNull() ?: return
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Computing local SHA-256 checksum...") }
-            try {
-                val result = privacyToolsEngine.computeFileSha256(safeUri)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        sha256FileCheck = result
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Checksum calculation failed."
-                    )
-                }
-            }
+        launchBusy(
+            busyMessage = "Computing local SHA-256 checksum...",
+            defaultErrorMessage = "Checksum calculation failed."
+        ) {
+            val result = privacyToolsEngine.computeFileSha256(safeUri)
+            BusyOutcome { it.copy(sha256FileCheck = result) }
         }
     }
 
@@ -743,27 +682,17 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
 
     fun importMarkdownOrTextFile(uri: Uri) {
         val safeUri = filterSafeIncomingUris(listOf(uri)).firstOrNull() ?: return
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Reading Markdown / text file...") }
-            try {
-                val imported = markdownPdfEngine.readTextFromUri(safeUri)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        showMarkdownDialog = true,
-                        markdownDraftTitle = imported.title,
-                        markdownDraftContent = imported.content
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Unable to read text file."
-                    )
-                }
+        launchBusy(
+            busyMessage = "Reading Markdown / text file...",
+            defaultErrorMessage = "Unable to read text file."
+        ) {
+            val imported = markdownPdfEngine.readTextFromUri(safeUri)
+            BusyOutcome {
+                it.copy(
+                    showMarkdownDialog = true,
+                    markdownDraftTitle = imported.title,
+                    markdownDraftContent = imported.content
+                )
             }
         }
     }
@@ -773,56 +702,36 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         content: String,
         options: MarkdownPdfOptions
     ) {
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Typesetting clean PDF...") }
-            try {
-                val doc = markdownPdfEngine.createPdfFromMarkdown(content, title, options)
-                val id = repository.saveDocument(doc)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        showMarkdownDialog = false,
-                        markdownDraftTitle = "",
-                        markdownDraftContent = "",
-                        statusBannerMessage = "Created ${doc.title}.pdf (${doc.pageCount} pages, metadata-free).",
-                        activeEditor = ActiveEditorScreen.Viewer(id)
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Markdown to PDF conversion failed."
-                    )
-                }
+        launchBusy(
+            busyMessage = "Typesetting clean PDF...",
+            defaultErrorMessage = "Markdown to PDF conversion failed."
+        ) {
+            val doc = markdownPdfEngine.createPdfFromMarkdown(content, title, options)
+            val id = repository.saveDocument(doc)
+            BusyOutcome {
+                it.copy(
+                    showMarkdownDialog = false,
+                    markdownDraftTitle = "",
+                    markdownDraftContent = "",
+                    statusBannerMessage = "Created ${doc.title}.pdf (${doc.pageCount} pages, metadata-free).",
+                    activeEditor = ActiveEditorScreen.Viewer(id)
+                )
             }
         }
     }
 
     fun createSampleAgreement() {
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Generating sample agreement PDF...") }
-            try {
-                val doc = pdfEngine.createSampleAgreementPdf()
-                val id = repository.saveDocument(doc)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        statusBannerMessage = "Created sample 3-page agreement.",
-                        activeEditor = ActiveEditorScreen.Viewer(id)
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Unable to create sample PDF."
-                    )
-                }
+        launchBusy(
+            busyMessage = "Generating sample agreement PDF...",
+            defaultErrorMessage = "Unable to create sample PDF."
+        ) {
+            val doc = pdfEngine.createSampleAgreementPdf()
+            val id = repository.saveDocument(doc)
+            BusyOutcome {
+                it.copy(
+                    statusBannerMessage = "Created sample 3-page agreement.",
+                    activeEditor = ActiveEditorScreen.Viewer(id)
+                )
             }
         }
     }
@@ -903,33 +812,23 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
             localState.update { it.copy(errorMessage = "Select at least 2 PDFs to merge.") }
             return
         }
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Merging ${ids.size} documents...") }
-            try {
-                val docs = ids.mapNotNull { repository.getDocument(it) }
-                if (docs.any { it.isEncrypted }) {
-                    throw IllegalStateException("Unlock encrypted PDFs before merging.")
-                }
-                val merged = pdfEngine.mergePdfs(docs.map { File(it.filePath) }, outputTitle)
-                val newId = repository.saveDocument(merged)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        mergeQueueIds = emptyList(),
-                        activeTab = StudioTab.FILES,
-                        activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = "Merged ${docs.size} PDFs into ${merged.title}.pdf"
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Merge failed."
-                    )
-                }
+        launchBusy(
+            busyMessage = "Merging ${ids.size} documents...",
+            defaultErrorMessage = "Merge failed."
+        ) {
+            val docs = ids.mapNotNull { repository.getDocument(it) }
+            if (docs.any { it.isEncrypted }) {
+                throw IllegalStateException("Unlock encrypted PDFs before merging.")
+            }
+            val merged = pdfEngine.mergePdfs(docs.map { File(it.filePath) }, outputTitle)
+            val newId = repository.saveDocument(merged)
+            BusyOutcome {
+                it.copy(
+                    mergeQueueIds = emptyList(),
+                    activeTab = StudioTab.FILES,
+                    activeEditor = ActiveEditorScreen.Viewer(newId),
+                    statusBannerMessage = "Merged ${docs.size} PDFs into ${merged.title}.pdf"
+                )
             }
         }
     }
@@ -940,72 +839,47 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         outputTitle: String,
         isExtractAction: Boolean
     ) {
-        viewModelScope.launch {
-            localState.update {
+        launchBusy(
+            busyMessage = if (isExtractAction) "Extracting selected pages..." else "Saving updated pages...",
+            defaultErrorMessage = "Page operation failed."
+        ) {
+            val password = localState.value.unlockedPasswords[document.id]
+            val result = pdfEngine.editOrExtractPages(
+                inputFile = File(document.filePath),
+                pageSpecs = pageSpecs,
+                outputTitle = outputTitle,
+                password = password
+            )
+            val newId = repository.saveDocument(result)
+            BusyOutcome {
                 it.copy(
-                    isBusy = true,
-                    busyMessage = if (isExtractAction) "Extracting selected pages..." else "Saving updated pages..."
+                    activeEditor = ActiveEditorScreen.Viewer(newId),
+                    statusBannerMessage = "Saved ${result.title}.pdf (${result.pageCount} pages)" +
+                        encryptionPreservedSuffix(password)
                 )
-            }
-            try {
-                val password = localState.value.unlockedPasswords[document.id]
-                val result = pdfEngine.editOrExtractPages(
-                    inputFile = File(document.filePath),
-                    pageSpecs = pageSpecs,
-                    outputTitle = outputTitle,
-                    password = password
-                )
-                val newId = repository.saveDocument(result)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = "Saved ${result.title}.pdf (${result.pageCount} pages)" +
-                            encryptionPreservedSuffix(password)
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Page operation failed."
-                    )
-                }
             }
         }
     }
 
     fun splitDocumentInChunks(document: DocumentEntity, pagesPerChunk: Int) {
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Splitting document...") }
-            try {
-                val password = localState.value.unlockedPasswords[document.id]
-                val parts = pdfEngine.splitIntoChunks(
-                    inputFile = File(document.filePath),
-                    pagesPerChunk = pagesPerChunk,
-                    baseTitle = document.title,
-                    password = password
+        launchBusy(
+            busyMessage = "Splitting document...",
+            defaultErrorMessage = "Split failed."
+        ) {
+            val password = localState.value.unlockedPasswords[document.id]
+            val parts = pdfEngine.splitIntoChunks(
+                inputFile = File(document.filePath),
+                pagesPerChunk = pagesPerChunk,
+                baseTitle = document.title,
+                password = password
+            )
+            parts.forEach { repository.saveDocument(it) }
+            BusyOutcome {
+                it.copy(
+                    activeEditor = null,
+                    statusBannerMessage = "Split into ${parts.size} separate PDF files" +
+                        encryptionPreservedSuffix(password)
                 )
-                parts.forEach { repository.saveDocument(it) }
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        activeEditor = null,
-                        statusBannerMessage = "Split into ${parts.size} separate PDF files" +
-                            encryptionPreservedSuffix(password)
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Split failed."
-                    )
-                }
             }
         }
     }
@@ -1050,43 +924,33 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         customAnnotation: String,
         outputTitle: String
     ) {
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Embedding signature into PDF...") }
-            try {
-                val password = localState.value.unlockedPasswords[document.id]
-                val signedDoc = pdfEngine.signPdf(
-                    inputFile = File(document.filePath),
-                    pageIndex = pageIndex,
-                    strokes = strokes,
-                    colorArgb = colorArgb,
-                    strokeWidthFactor = strokeWidthFactor,
-                    normCenterX = normCenterX,
-                    normCenterY = normCenterY,
-                    normWidth = normWidth,
-                    includeAuditStamp = includeAuditStamp,
-                    signerName = signerName,
-                    customAnnotation = customAnnotation,
-                    outputTitle = outputTitle,
-                    password = password
+        launchBusy(
+            busyMessage = "Embedding signature into PDF...",
+            defaultErrorMessage = "Signing failed."
+        ) {
+            val password = localState.value.unlockedPasswords[document.id]
+            val signedDoc = pdfEngine.signPdf(
+                inputFile = File(document.filePath),
+                pageIndex = pageIndex,
+                strokes = strokes,
+                colorArgb = colorArgb,
+                strokeWidthFactor = strokeWidthFactor,
+                normCenterX = normCenterX,
+                normCenterY = normCenterY,
+                normWidth = normWidth,
+                includeAuditStamp = includeAuditStamp,
+                signerName = signerName,
+                customAnnotation = customAnnotation,
+                outputTitle = outputTitle,
+                password = password
+            )
+            val newId = repository.saveDocument(signedDoc)
+            BusyOutcome {
+                it.copy(
+                    activeEditor = ActiveEditorScreen.Viewer(newId),
+                    statusBannerMessage = "Signed PDF saved with SHA-256 verification" +
+                        encryptionPreservedSuffix(password)
                 )
-                val newId = repository.saveDocument(signedDoc)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = "Signed PDF saved with SHA-256 verification" +
-                            encryptionPreservedSuffix(password)
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Signing failed."
-                    )
-                }
             }
         }
     }
@@ -1098,64 +962,44 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         allowCopying: Boolean,
         outputTitle: String
     ) {
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Encrypting PDF (AES-128)...") }
-            try {
-                val lockedDoc = pdfEngine.protectPdfWithPassword(
-                    inputFile = File(document.filePath),
-                    userPassword = password,
-                    allowPrinting = allowPrinting,
-                    allowCopying = allowCopying,
-                    outputTitle = outputTitle
+        launchBusy(
+            busyMessage = "Encrypting PDF (AES-256)...",
+            defaultErrorMessage = "Encryption failed."
+        ) {
+            val lockedDoc = pdfEngine.protectPdfWithPassword(
+                inputFile = File(document.filePath),
+                userPassword = password,
+                allowPrinting = allowPrinting,
+                allowCopying = allowCopying,
+                outputTitle = outputTitle
+            )
+            val newId = repository.saveDocument(lockedDoc)
+            BusyOutcome {
+                it.copy(
+                    unlockedPasswords = it.unlockedPasswords + (newId to password),
+                    activeEditor = ActiveEditorScreen.Viewer(newId),
+                    statusBannerMessage = "AES-256 password-protected PDF saved."
                 )
-                val newId = repository.saveDocument(lockedDoc)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        unlockedPasswords = it.unlockedPasswords + (newId to password),
-                        activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = "Password-protected PDF saved."
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Encryption failed."
-                    )
-                }
             }
         }
     }
 
     fun unlockAndSaveCopy(document: DocumentEntity, password: String) {
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Removing PDF encryption...") }
-            try {
-                val unlockedDoc = pdfEngine.unlockPdfWithPassword(
-                    inputFile = File(document.filePath),
-                    password = password,
-                    outputTitle = "${document.title}_Unlocked"
+        launchBusy(
+            busyMessage = "Removing PDF encryption...",
+            defaultErrorMessage = "Incorrect password or unable to decrypt."
+        ) {
+            val unlockedDoc = pdfEngine.unlockPdfWithPassword(
+                inputFile = File(document.filePath),
+                password = password,
+                outputTitle = "${document.title}_Unlocked"
+            )
+            val newId = repository.saveDocument(unlockedDoc)
+            BusyOutcome {
+                it.copy(
+                    activeEditor = ActiveEditorScreen.Viewer(newId),
+                    statusBannerMessage = "Saved unlocked PDF copy."
                 )
-                val newId = repository.saveDocument(unlockedDoc)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = "Saved unlocked PDF copy."
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = "Incorrect password or unable to decrypt."
-                    )
-                }
             }
         }
     }
@@ -1201,40 +1045,30 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         flattenForm: Boolean,
         outputTitle: String
     ) {
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Saving filled PDF form...") }
-            try {
-                val password = localState.value.unlockedPasswords[document.id]
-                val filledDoc = proToolsEngine.fillAcroFormAndSave(
-                    inputFile = File(document.filePath),
-                    values = values,
-                    flattenForm = flattenForm,
-                    outputTitle = outputTitle,
-                    password = password
+        launchBusy(
+            busyMessage = "Saving filled PDF form...",
+            defaultErrorMessage = "Unable to fill PDF form."
+        ) {
+            val password = localState.value.unlockedPasswords[document.id]
+            val filledDoc = proToolsEngine.fillAcroFormAndSave(
+                inputFile = File(document.filePath),
+                values = values,
+                flattenForm = flattenForm,
+                outputTitle = outputTitle,
+                password = password
+            )
+            val newId = repository.saveDocument(filledDoc)
+            BusyOutcome {
+                it.copy(
+                    activeEditor = ActiveEditorScreen.Viewer(newId),
+                    statusBannerMessage = (
+                        if (flattenForm) {
+                            "Saved & flattened form PDF (${filledDoc.title}.pdf)"
+                        } else {
+                            "Saved editable filled PDF (${filledDoc.title}.pdf)"
+                        }
+                        ) + encryptionPreservedSuffix(password)
                 )
-                val newId = repository.saveDocument(filledDoc)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = (
-                            if (flattenForm) {
-                                "Saved & flattened form PDF (${filledDoc.title}.pdf)"
-                            } else {
-                                "Saved editable filled PDF (${filledDoc.title}.pdf)"
-                            }
-                            ) + encryptionPreservedSuffix(password)
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Unable to fill PDF form."
-                    )
-                }
             }
         }
     }
@@ -1249,39 +1083,29 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         preserveDates: Boolean,
         stripScriptsAndLinks: Boolean = true
     ) {
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Scrubbing hidden PDF metadata & actions...") }
-            try {
-                val password = localState.value.unlockedPasswords[document.id]
-                val result = proToolsEngine.scrubMetadataWithAudit(
-                    inputFile = File(document.filePath),
-                    outputTitle = outputTitle,
-                    preserveDates = preserveDates,
-                    stripScriptsAndLinks = stripScriptsAndLinks,
-                    password = password
+        launchBusy(
+            busyMessage = "Scrubbing hidden PDF metadata & actions...",
+            defaultErrorMessage = "Metadata scrub failed."
+        ) {
+            val password = localState.value.unlockedPasswords[document.id]
+            val result = proToolsEngine.scrubMetadataWithAudit(
+                inputFile = File(document.filePath),
+                outputTitle = outputTitle,
+                preserveDates = preserveDates,
+                stripScriptsAndLinks = stripScriptsAndLinks,
+                password = password
+            )
+            val newId = repository.saveDocument(result.document)
+            BusyOutcome {
+                it.copy(
+                    activeEditor = ActiveEditorScreen.Viewer(newId),
+                    lastPrivacyAudit = result.audit,
+                    statusBannerMessage = if (password != null) {
+                        "Scrubbed copy saved — password protection preserved."
+                    } else {
+                        null
+                    }
                 )
-                val newId = repository.saveDocument(result.document)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        activeEditor = ActiveEditorScreen.Viewer(newId),
-                        lastPrivacyAudit = result.audit,
-                        statusBannerMessage = if (password != null) {
-                            "Scrubbed copy saved — password protection preserved."
-                        } else {
-                            null
-                        }
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Metadata scrub failed."
-                    )
-                }
             }
         }
     }
@@ -1290,6 +1114,15 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         return try {
             val password = localState.value.unlockedPasswords[document.id]
             Result.success(proToolsEngine.detectPiiBoxesForPage(File(document.filePath), pageIndex, password))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun detectPiiAllPages(document: DocumentEntity): Result<List<PageMarkupBox>> {
+        return try {
+            val password = localState.value.unlockedPasswords[document.id]
+            Result.success(proToolsEngine.detectPiiBoxesAllPages(File(document.filePath), password))
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1324,70 +1157,58 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         markups: List<PageMarkupBox>,
         outputTitle: String
     ) {
-        viewModelScope.launch {
-            localState.update {
-                it.copy(isBusy = true, busyMessage = "Applying permanent redactions & markups...")
-            }
-            try {
-                val password = localState.value.unlockedPasswords[document.id]
-                val updated = proToolsEngine.applyMarkups(
-                    inputFile = File(document.filePath),
-                    markups = markups,
-                    outputTitle = outputTitle,
-                    password = password
+        launchBusy(
+            busyMessage = "Applying permanent redactions & markups...",
+            defaultErrorMessage = "Markup failed."
+        ) {
+            val password = localState.value.unlockedPasswords[document.id]
+            val updated = proToolsEngine.applyMarkups(
+                inputFile = File(document.filePath),
+                markups = markups,
+                outputTitle = outputTitle,
+                password = password
+            )
+            val newId = repository.saveDocument(updated)
+            BusyOutcome {
+                it.copy(
+                    activeEditor = ActiveEditorScreen.Viewer(newId),
+                    statusBannerMessage = "Saved ${updated.title}.pdf with flattened redactions" +
+                        encryptionPreservedSuffix(password)
                 )
-                val newId = repository.saveDocument(updated)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = "Saved ${updated.title}.pdf with flattened redactions" +
-                            encryptionPreservedSuffix(password)
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Markup failed."
-                    )
-                }
             }
         }
     }
 
     fun exportSearchableOcrPdf(document: DocumentEntity, outputTitle: String) {
-        viewModelScope.launch {
-            localState.update {
-                it.copy(isBusy = true, busyMessage = "Building searchable OCR PDF layer...")
+        launchBusy(
+            busyMessage = "Building searchable OCR PDF layer...",
+            defaultErrorMessage = "Searchable PDF creation failed."
+        ) {
+            val password = localState.value.unlockedPasswords[document.id]
+            val ocrResult = proToolsEngine.exportSearchableOcrPdf(
+                inputFile = File(document.filePath),
+                outputTitle = outputTitle,
+                password = password
+            )
+            val (newId, transcriptPersisted) = saveDocumentFailSafeTranscript(ocrResult.document)
+            val baseBanner = when {
+                ocrResult.ocrPagesCount == 0 ->
+                    "All ${ocrResult.preservedVectorPagesCount} page(s) already have searchable text — kept original vector quality."
+                ocrResult.preservedVectorPagesCount > 0 ->
+                    "Added OCR layer to ${ocrResult.ocrPagesCount} scanned page(s); kept ${ocrResult.preservedVectorPagesCount} text page(s) vector."
+                else ->
+                    "Saved searchable OCR PDF (${ocrResult.document.title}.pdf)."
             }
-            try {
-                val password = localState.value.unlockedPasswords[document.id]
-                val searchable = proToolsEngine.exportSearchableOcrPdf(
-                    inputFile = File(document.filePath),
-                    outputTitle = outputTitle,
-                    password = password
+            val keyWarning = if (!transcriptPersisted && ocrResult.document.hasOcrText) {
+                " Note: Android Keystore unavailable, so OCR transcript wasn't cached in SQLite."
+            } else {
+                ""
+            }
+            BusyOutcome {
+                it.copy(
+                    activeEditor = ActiveEditorScreen.Viewer(newId),
+                    statusBannerMessage = baseBanner + encryptionPreservedSuffix(password) + keyWarning
                 )
-                val newId = repository.saveDocument(searchable)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = "Saved searchable OCR PDF (${searchable.title}.pdf)" +
-                            encryptionPreservedSuffix(password)
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Searchable PDF creation failed."
-                    )
-                }
             }
         }
     }
@@ -1397,34 +1218,24 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         config: StampConfig,
         outputTitle: String
     ) {
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Stamping watermarks & page numbers...") }
-            try {
-                val password = localState.value.unlockedPasswords[document.id]
-                val stamped = proToolsEngine.applyWatermarkAndPageNumbers(
-                    inputFile = File(document.filePath),
-                    config = config,
-                    outputTitle = outputTitle,
-                    password = password
+        launchBusy(
+            busyMessage = "Stamping watermarks & page numbers...",
+            defaultErrorMessage = "Stamping failed."
+        ) {
+            val password = localState.value.unlockedPasswords[document.id]
+            val stamped = proToolsEngine.applyWatermarkAndPageNumbers(
+                inputFile = File(document.filePath),
+                config = config,
+                outputTitle = outputTitle,
+                password = password
+            )
+            val newId = repository.saveDocument(stamped)
+            BusyOutcome {
+                it.copy(
+                    activeEditor = ActiveEditorScreen.Viewer(newId),
+                    statusBannerMessage = "Saved stamped PDF (${stamped.title}.pdf)" +
+                        encryptionPreservedSuffix(password)
                 )
-                val newId = repository.saveDocument(stamped)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = "Saved stamped PDF (${stamped.title}.pdf)" +
-                            encryptionPreservedSuffix(password)
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Stamping failed."
-                    )
-                }
             }
         }
     }
@@ -1434,41 +1245,31 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         preset: CompressionPreset,
         outputTitle: String
     ) {
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Optimizing PDF (${preset.label})...") }
-            try {
-                val password = localState.value.unlockedPasswords[document.id]
-                val result = proToolsEngine.compressPdf(
-                    inputFile = File(document.filePath),
-                    preset = preset,
-                    outputTitle = outputTitle,
-                    password = password
+        launchBusy(
+            busyMessage = "Optimizing PDF (${preset.label})...",
+            defaultErrorMessage = "Compression failed."
+        ) {
+            val password = localState.value.unlockedPasswords[document.id]
+            val result = proToolsEngine.compressPdf(
+                inputFile = File(document.filePath),
+                preset = preset,
+                outputTitle = outputTitle,
+                password = password
+            )
+            val newId = repository.saveDocument(result.document)
+            val savedBytes = (result.originalBytes - result.compressedBytes).coerceAtLeast(0L)
+            val pct = if (result.originalBytes > 0) ((savedBytes * 100) / result.originalBytes) else 0
+            BusyOutcome {
+                it.copy(
+                    activeEditor = ActiveEditorScreen.Viewer(newId),
+                    statusBannerMessage = if (savedBytes > 0) {
+                        "Compressed by $pct% (saved ${formatSize(savedBytes)}, ${result.imagesRecompressed} images optimized)" +
+                            encryptionPreservedSuffix(password)
+                    } else {
+                        "Already compact (${formatSize(result.compressedBytes)} — vector structure preserved)" +
+                            encryptionPreservedSuffix(password)
+                    }
                 )
-                val newId = repository.saveDocument(result.document)
-                val savedBytes = (result.originalBytes - result.compressedBytes).coerceAtLeast(0L)
-                val pct = if (result.originalBytes > 0) ((savedBytes * 100) / result.originalBytes) else 0
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        activeEditor = ActiveEditorScreen.Viewer(newId),
-                        statusBannerMessage = if (savedBytes > 0) {
-                            "Compressed by $pct% (saved ${formatSize(savedBytes)}, ${result.imagesRecompressed} images optimized)" +
-                                encryptionPreservedSuffix(password)
-                        } else {
-                            "Already compact (${formatSize(result.compressedBytes)} — vector structure preserved)" +
-                                encryptionPreservedSuffix(password)
-                        }
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Compression failed."
-                    )
-                }
             }
         }
     }
@@ -1497,13 +1298,21 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                 } else {
                     res.text
                 }
-                repository.updateDocument(
-                    document.copy(
-                        hasOcrText = true,
-                        extractedText = mergedText,
-                        updatedAt = System.currentTimeMillis()
+                try {
+                    repository.updateDocument(
+                        document.copy(
+                            hasOcrText = true,
+                            extractedText = mergedText,
+                            updatedAt = System.currentTimeMillis()
+                        )
                     )
-                )
+                } catch (_: VaultCipherException) {
+                    localState.update {
+                        it.copy(
+                            errorMessage = "OCR succeeded in memory, but Android Keystore could not encrypt the transcript—omitted from disk."
+                        )
+                    }
+                }
             }
             Result.success(res)
         } catch (e: Exception) {
@@ -1513,25 +1322,13 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
 
     fun runStandaloneImageOcr(uri: Uri) {
         val safeUri = filterSafeIncomingUris(listOf(uri)).firstOrNull() ?: return
-        viewModelScope.launch {
-            localState.update { it.copy(isBusy = true, busyMessage = "Running on-device ML Kit OCR...") }
-            try {
-                val text = pdfEngine.extractTextFromImageUri(safeUri)
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        standaloneOcrText = text.ifBlank { "No text detected in selected image." }
-                    )
-                }
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Image OCR failed."
-                    )
-                }
+        launchBusy(
+            busyMessage = "Running on-device ML Kit OCR...",
+            defaultErrorMessage = "Image OCR failed."
+        ) {
+            val text = pdfEngine.extractTextFromImageUri(safeUri)
+            BusyOutcome {
+                it.copy(standaloneOcrText = text.ifBlank { "No text detected in selected image." })
             }
         }
     }
@@ -1551,7 +1348,7 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                 state.copy(
                     activeEditor = if (closeIfOpen) null else state.activeEditor,
                     unlockedPasswords = state.unlockedPasswords - document.id,
-                    statusBannerMessage = "Removed \"${document.title}\" from workspace."
+                    statusBannerMessage = "Wiped & removed \"${document.title}\" from workspace."
                 )
             }
         }
@@ -1640,7 +1437,7 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                             state.unlockedPasswords
                         },
                         statusBannerMessage = when {
-                            removedWorkingCopy -> "Exported clean PDF and removed local working copy."
+                            removedWorkingCopy -> "Exported clean PDF and securely wiped local working copy."
                             shouldSanitizeExport && stripActive -> "Exported sanitized PDF (metadata & scripts stripped, forms flattened)."
                             shouldSanitizeExport -> "Exported clean PDF (identifying metadata stripped)."
                             else -> "PDF saved to selected folder."
@@ -1650,7 +1447,7 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
             } catch (e: Exception) {
                 localState.update { it.copy(errorMessage = e.message ?: "Export failed.") }
             } finally {
-                withContext(Dispatchers.IO) { runCatching { tempClean?.delete() } }
+                withContext(Dispatchers.IO) { SecureFileWiper.secureDelete(tempClean) }
             }
         }
     }
@@ -1676,63 +1473,46 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         widthPx: Int,
         onReadyToLaunchPicker: (suggestedFileName: String, isZip: Boolean, format: ExportImageFormat) -> Unit
     ) {
-        viewModelScope.launch {
-            localState.update {
-                it.copy(
-                    isBusy = true,
-                    busyMessage = if (pageIndices.size > 1) {
-                        "Rendering ${pageIndices.size} clean ${format.name} pages..."
-                    } else {
-                        "Rendering clean ${format.name} image..."
-                    }
+        launchBusy(
+            busyMessage = if (pageIndices.size > 1) {
+                "Rendering ${pageIndices.size} clean ${format.name} pages..."
+            } else {
+                "Rendering clean ${format.name} image..."
+            },
+            defaultErrorMessage = "Image rendering failed."
+        ) {
+            val password = localState.value.unlockedPasswords[document.id]
+            val isZip = pageIndices.size > 1
+            val file = if (isZip) {
+                proToolsEngine.renderPdfPagesToImageZip(
+                    inputFile = File(document.filePath),
+                    pageIndices = pageIndices,
+                    format = format,
+                    widthPx = widthPx,
+                    baseName = document.title,
+                    password = password,
+                    forShare = false
+                )
+            } else {
+                proToolsEngine.renderSinglePdfPageToImageFile(
+                    inputFile = File(document.filePath),
+                    pageIndex = pageIndices.first(),
+                    format = format,
+                    widthPx = widthPx,
+                    baseName = document.title,
+                    password = password,
+                    forShare = false
                 )
             }
-            try {
-                val password = localState.value.unlockedPasswords[document.id]
-                val isZip = pageIndices.size > 1
-                val file = if (isZip) {
-                    proToolsEngine.renderPdfPagesToImageZip(
-                        inputFile = File(document.filePath),
-                        pageIndices = pageIndices,
-                        format = format,
-                        widthPx = widthPx,
-                        baseName = document.title,
-                        password = password,
-                        forShare = false
-                    )
-                } else {
-                    proToolsEngine.renderSinglePdfPageToImageFile(
-                        inputFile = File(document.filePath),
-                        pageIndex = pageIndices.first(),
-                        format = format,
-                        widthPx = widthPx,
-                        baseName = document.title,
-                        password = password,
-                        forShare = false
-                    )
-                }
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        pendingBinaryExportFilePath = file.absolutePath
-                    )
-                }
-                val suggestedName = if (isZip) {
-                    "${document.title}_pages.zip"
-                } else {
-                    "${document.title}_p${pageIndices.first() + 1}.${format.extension}"
-                }
-                onReadyToLaunchPicker(suggestedName, isZip, format)
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Image rendering failed."
-                    )
-                }
+            val suggestedName = if (isZip) {
+                "${document.title}_pages.zip"
+            } else {
+                "${document.title}_p${pageIndices.first() + 1}.${format.extension}"
             }
+            BusyOutcome(
+                transform = { it.copy(pendingBinaryExportFilePath = file.absolutePath) },
+                afterUpdate = { onReadyToLaunchPicker(suggestedName, isZip, format) }
+            )
         }
     }
 
@@ -1750,7 +1530,7 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         }
         if (binaryPath != null) {
             viewModelScope.launch(Dispatchers.IO) {
-                runCatching { File(binaryPath).delete() }
+                SecureFileWiper.secureDelete(File(binaryPath))
             }
         }
     }
@@ -1761,7 +1541,7 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         if (path == null) return
         val sourceFile = File(path)
         if (destUri == null) {
-            viewModelScope.launch(Dispatchers.IO) { runCatching { sourceFile.delete() } }
+            viewModelScope.launch(Dispatchers.IO) { SecureFileWiper.secureDelete(sourceFile) }
             return
         }
         viewModelScope.launch {
@@ -1771,7 +1551,7 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
             } catch (e: Exception) {
                 localState.update { it.copy(errorMessage = e.message ?: "Image export failed.") }
             } finally {
-                withContext(Dispatchers.IO) { runCatching { sourceFile.delete() } }
+                withContext(Dispatchers.IO) { SecureFileWiper.secureDelete(sourceFile) }
             }
         }
     }
@@ -1783,60 +1563,46 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         widthPx: Int,
         onIntentReady: (Intent) -> Unit
     ) {
-        viewModelScope.launch {
-            localState.update {
-                it.copy(
-                    isBusy = true,
-                    busyMessage = "Preparing clean ${format.name} for sharing..."
+        launchBusy(
+            busyMessage = "Preparing clean ${format.name} for sharing...",
+            defaultErrorMessage = "Unable to share images."
+        ) {
+            val password = localState.value.unlockedPasswords[document.id]
+            val isZip = pageIndices.size > 1
+            val shareFile = if (isZip) {
+                proToolsEngine.renderPdfPagesToImageZip(
+                    inputFile = File(document.filePath),
+                    pageIndices = pageIndices,
+                    format = format,
+                    widthPx = widthPx,
+                    baseName = document.title,
+                    password = password,
+                    forShare = true
+                )
+            } else {
+                proToolsEngine.renderSinglePdfPageToImageFile(
+                    inputFile = File(document.filePath),
+                    pageIndex = pageIndices.first(),
+                    format = format,
+                    widthPx = widthPx,
+                    baseName = document.title,
+                    password = password,
+                    forShare = true
                 )
             }
-            try {
-                val password = localState.value.unlockedPasswords[document.id]
-                val isZip = pageIndices.size > 1
-                val shareFile = if (isZip) {
-                    proToolsEngine.renderPdfPagesToImageZip(
-                        inputFile = File(document.filePath),
-                        pageIndices = pageIndices,
-                        format = format,
-                        widthPx = widthPx,
-                        baseName = document.title,
-                        password = password,
-                        forShare = true
-                    )
-                } else {
-                    proToolsEngine.renderSinglePdfPageToImageFile(
-                        inputFile = File(document.filePath),
-                        pageIndex = pageIndices.first(),
-                        format = format,
-                        widthPx = widthPx,
-                        baseName = document.title,
-                        password = password,
-                        forShare = true
-                    )
-                }
-                val uri = FileProvider.getUriForFile(
-                    getApplication(),
-                    "${getApplication<Application>().packageName}.fileprovider",
-                    shareFile
-                )
-                val mime = if (isZip) "application/zip" else format.mimeType
-                val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = mime
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    putExtra(Intent.EXTRA_SUBJECT, shareFile.name)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                localState.update { it.copy(isBusy = false, busyMessage = "") }
-                onIntentReady(intent)
-            } catch (e: Exception) {
-                localState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        errorMessage = e.message ?: "Unable to share images."
-                    )
-                }
+            val uri = FileProvider.getUriForFile(
+                getApplication(),
+                "${getApplication<Application>().packageName}.fileprovider",
+                shareFile
+            )
+            val mime = if (isZip) "application/zip" else format.mimeType
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, shareFile.name)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
+            BusyOutcome(afterUpdate = { onIntentReady(intent) })
         }
     }
 
@@ -1853,7 +1619,7 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                     }
                     if (shouldSanitizeShare) {
                         val exportsDir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
-                        pruneOldTempFiles(exportsDir)
+                        SecureFileWiper.sweepStaleFiles(exportsDir, maxAgeMs = 12L * 60L * 60L * 1000L)
                         val cleanName = WorkspacePathGuard.sanitizeFileName(document.title, fallback = "CleanDraft_Doc")
                         val shareFile = File(exportsDir, "${cleanName}_clean_${WorkspacePathGuard.nextUniqueSuffix()}.pdf")
                         var temp: File? = null
@@ -1865,10 +1631,10 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                             )
                             temp.copyTo(shareFile, overwrite = true)
                         } catch (t: Throwable) {
-                            runCatching { shareFile.delete() }
+                            SecureFileWiper.secureDelete(shareFile)
                             throw t
                         } finally {
-                            temp?.delete()
+                            SecureFileWiper.secureDelete(temp)
                         }
                         val uri = FileProvider.getUriForFile(
                             getApplication(),
@@ -1892,47 +1658,20 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun buildPortableWorkspaceManifestJson(onReady: (String) -> Unit) {
+    fun buildPortableWorkspaceManifestJson(
+        includeOcrTranscripts: Boolean = false,
+        onReady: (String) -> Unit
+    ) {
         viewModelScope.launch {
             try {
                 val docs = repository.getAllDocumentsSnapshot()
                 val sigs = repository.getAllSignaturesSnapshot()
                 val formattedJson = withContext(Dispatchers.Default) {
-                    val root = JSONObject().apply {
-                        put("schemaVersion", 1)
-                        put("exportedAt", System.currentTimeMillis())
-                        put("documents", JSONArray().apply {
-                            docs.forEach { d ->
-                                put(JSONObject().apply {
-                                    put("title", d.title)
-                                    put("pageCount", d.pageCount)
-                                    put("fileSizeBytes", d.fileSizeBytes)
-                                    put("sha256", d.sha256)
-                                    put("status", d.status)
-                                    put("isEncrypted", d.isEncrypted)
-                                    put("isSigned", d.isSigned)
-                                    if (d.isEncrypted) {
-                                        put("extractedText", "")
-                                        put("ocrTextOmittedForEncryptedDoc", d.hasOcrText)
-                                    } else {
-                                        put("extractedText", d.extractedText)
-                                    }
-                                    put("updatedAt", d.updatedAt)
-                                })
-                            }
-                        })
-                        put("signatures", JSONArray().apply {
-                            sigs.forEach { s ->
-                                put(JSONObject().apply {
-                                    put("label", s.label)
-                                    put("colorArgb", s.colorArgb)
-                                    put("strokeWidthFactor", s.strokeWidthFactor.toDouble())
-                                    put("strokes", JSONArray(s.strokesJson))
-                                })
-                            }
-                        })
-                    }
-                    root.toString(2)
+                    buildPortableManifestJsonString(
+                        docs = docs,
+                        sigs = sigs,
+                        includeOcrTranscripts = includeOcrTranscripts
+                    )
                 }
                 onReady(formattedJson)
             } catch (e: Exception) {
@@ -1946,15 +1685,15 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         pageTextCache.evictAll()
         viewModelScope.launch(Dispatchers.IO) {
             val cache = getApplication<Application>().cacheDir
-            File(cache, "pdf_tmp").deleteRecursively()
-            File(cache, "exports").deleteRecursively()
-            File(cache, "cam_scans").deleteRecursively()
-            localState.update { it.copy(statusBannerMessage = "Cleared preview render & export caches.") }
+            SecureFileWiper.wipeDirectoryContents(File(cache, "pdf_tmp"))
+            SecureFileWiper.wipeDirectoryContents(File(cache, "exports"))
+            SecureFileWiper.wipeDirectoryContents(File(cache, "cam_scans"))
+            localState.update { it.copy(statusBannerMessage = "Securely wiped preview, temp & export caches.") }
         }
     }
 
     private fun encryptionPreservedSuffix(password: String?): String =
-        if (password != null) " — password protection preserved." else ""
+        if (password != null) " — AES-256 protection preserved." else ""
 
     private fun filterSafeIncomingUris(uris: List<Uri>): List<Uri> {
         if (uris.isEmpty()) return emptyList()
@@ -1974,7 +1713,7 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                     val p = uri.path ?: return@forEach
                     val file = File(p)
                     if (WorkspacePathGuard.isPathWithinDirectory(file, camDir) && file.exists()) {
-                        runCatching { file.delete() }
+                        SecureFileWiper.secureDelete(file)
                     }
                 }
             }
@@ -1992,13 +1731,83 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    private fun pruneOldTempFiles(dir: File, maxAgeMs: Long = 12L * 60 * 60 * 1000) {
-        if (!dir.exists()) return
-        val cutoff = System.currentTimeMillis() - maxAgeMs
-        dir.listFiles()?.forEach { file ->
-            if (file.isFile && file.lastModified() < cutoff) {
-                file.delete()
+    companion object {
+        private fun escapeJsonString(raw: String): String = buildString(raw.length + 16) {
+            append('"')
+            for (ch in raw) {
+                when (ch) {
+                    '"' -> append("\\\"")
+                    '\\' -> append("\\\\")
+                    '\b' -> append("\\b")
+                    '\u000C' -> append("\\f")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> if (ch.code < 0x20) {
+                        append("\\u%04x".format(ch.code))
+                    } else {
+                        append(ch)
+                    }
+                }
             }
+            append('"')
+        }
+
+        internal fun buildPortableManifestJsonString(
+            docs: List<DocumentEntity>,
+            sigs: List<SignatureEntity>,
+            includeOcrTranscripts: Boolean,
+            exportedAt: Long = System.currentTimeMillis()
+        ): String = buildString {
+            append("{\n")
+            append("  \"schemaVersion\": 2,\n")
+            append("  \"exportedAt\": ").append(exportedAt).append(",\n")
+            append("  \"ocrTranscriptsIncluded\": ").append(includeOcrTranscripts).append(",\n")
+            append("  \"documents\": [")
+            docs.forEachIndexed { idx, d ->
+                if (idx > 0) append(',')
+                append("\n    {\n")
+                append("      \"title\": ").append(escapeJsonString(d.title)).append(",\n")
+                append("      \"pageCount\": ").append(d.pageCount).append(",\n")
+                append("      \"fileSizeBytes\": ").append(d.fileSizeBytes).append(",\n")
+                append("      \"sha256\": ").append(escapeJsonString(d.sha256)).append(",\n")
+                append("      \"status\": ").append(escapeJsonString(d.status)).append(",\n")
+                append("      \"isEncrypted\": ").append(d.isEncrypted).append(",\n")
+                append("      \"isSigned\": ").append(d.isSigned).append(",\n")
+                when {
+                    d.isEncrypted -> {
+                        append("      \"extractedText\": \"\",\n")
+                        append("      \"ocrTextOmittedForEncryptedDoc\": ").append(d.hasOcrText).append(",\n")
+                    }
+                    includeOcrTranscripts -> {
+                        append("      \"extractedText\": ").append(escapeJsonString(d.extractedText)).append(",\n")
+                        append("      \"ocrTextIncluded\": ").append(d.extractedText.isNotEmpty()).append(",\n")
+                    }
+                    else -> {
+                        append("      \"extractedText\": \"\",\n")
+                        append("      \"ocrTextIncluded\": false,\n")
+                        append("      \"ocrTextOmittedByDefault\": ").append(d.hasOcrText).append(",\n")
+                    }
+                }
+                append("      \"updatedAt\": ").append(d.updatedAt).append('\n')
+                append("    }")
+            }
+            if (docs.isNotEmpty()) append('\n').append("  ")
+            append("],\n")
+            append("  \"signatures\": [")
+            sigs.forEachIndexed { idx, s ->
+                if (idx > 0) append(',')
+                val strokes = s.strokesJson.trim().ifEmpty { "[]" }
+                append("\n    {\n")
+                append("      \"label\": ").append(escapeJsonString(s.label)).append(",\n")
+                append("      \"colorArgb\": ").append(s.colorArgb).append(",\n")
+                append("      \"strokeWidthFactor\": ").append(s.strokeWidthFactor.toDouble()).append(",\n")
+                append("      \"strokes\": ").append(strokes).append('\n')
+                append("    }")
+            }
+            if (sigs.isNotEmpty()) append('\n').append("  ")
+            append("]\n")
+            append('}')
         }
     }
 }

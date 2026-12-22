@@ -303,4 +303,32 @@ class PdfProcessingFixesTest {
             assertTrue("AcroForm must be removed when stripScriptsAndLinks=true", doc.documentCatalog.acroForm == null)
         }
     }
+
+    @Test
+    fun `exportSearchableOcrPdf keeps digital text pages as vector without rasterizing`() = runBlocking {
+        val digitalPdf = File(tempDir, "digital_contract.pdf")
+        PDDocument().use { doc ->
+            val page = PDPage(PDRectangle.LETTER)
+            doc.addPage(page)
+            PDPageContentStream(doc, page).use { cs ->
+                cs.beginText()
+                cs.setFont(PDType1Font.HELVETICA_BOLD, 12f)
+                cs.newLineAtOffset(50f, 700f)
+                cs.showText("CleanDraft digital vector text page should stay crisp and lossless.")
+                cs.endText()
+            }
+            doc.save(digitalPdf)
+        }
+
+        val res = proToolsEngine.exportSearchableOcrPdf(
+            inputFile = digitalPdf,
+            outputTitle = "DigitalPreserved"
+        )
+        assertEquals(1, res.preservedVectorPagesCount)
+        assertEquals(0, res.ocrPagesCount)
+        PDDocument.load(File(res.document.filePath)).use { out ->
+            assertEquals(1, out.numberOfPages)
+            assertTrue(out.getPage(0).resources.fontNames.any())
+        }
+    }
 }

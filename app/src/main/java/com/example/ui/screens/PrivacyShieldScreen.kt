@@ -25,6 +25,7 @@ import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PrivacyTip
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -62,13 +63,15 @@ import androidx.compose.runtime.DisposableEffect
 fun PrivacyShieldScreen(
     uiState: CleanDraftUiState,
     viewModel: CleanDraftViewModel,
-    onExportWorkspaceManifest: () -> Unit,
+    onExportWorkspaceManifest: (includeOcrTranscripts: Boolean) -> Unit,
     onPickPhotosToScrub: () -> Unit,
     onPickFileForSha256: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var expectedHashInput by rememberSaveable { mutableStateOf("") }
+    var showExportManifestDialog by rememberSaveable { mutableStateOf(false) }
+    var includeOcrInJsonExport by rememberSaveable { mutableStateOf(false) }
     val networkPermissions = remember(context) {
         runCatching {
             @Suppress("DEPRECATION")
@@ -320,7 +323,10 @@ fun PrivacyShieldScreen(
 
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(
-                                onClick = onExportWorkspaceManifest,
+                                onClick = {
+                                    includeOcrInJsonExport = false
+                                    showExportManifestDialog = true
+                                },
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag("export_manifest_button")
@@ -471,6 +477,58 @@ fun PrivacyShieldScreen(
 
             item { Spacer(modifier = Modifier.height(72.dp)) }
         }
+    }
+
+    if (showExportManifestDialog) {
+        AlertDialog(
+            onDismissRequest = { showExportManifestDialog = false },
+            title = { Text("Export Local Workspace JSON") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Exports document titles, page counts, SHA-256 checksums, and vector signature strokes to a portable JSON file.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text("Include OCR Text Transcripts", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Default OFF: Transcripts are encrypted at rest inside CleanDraft; enabling this writes decrypted text of unlocked PDFs as plaintext JSON.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = includeOcrInJsonExport,
+                            onCheckedChange = { includeOcrInJsonExport = it },
+                            modifier = Modifier.testTag("toggle_include_ocr_json")
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val include = includeOcrInJsonExport
+                        showExportManifestDialog = false
+                        onExportWorkspaceManifest(include)
+                    },
+                    modifier = Modifier.testTag("confirm_export_manifest_button")
+                ) {
+                    Text("Export JSON")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExportManifestDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

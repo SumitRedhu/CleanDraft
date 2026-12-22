@@ -732,7 +732,7 @@ private fun ProtectPdfDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "Protects this document with 128-bit PDF encryption before exporting or sharing.",
+                    "Protects this document with 256-bit AES PDF encryption before exporting or sharing.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -746,7 +746,7 @@ private fun ProtectPdfDialog(
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
-                    label = { Text("Password (min 4 chars)") },
+                    label = { Text("Password (min 6 chars)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -772,7 +772,7 @@ private fun ProtectPdfDialog(
         confirmButton = {
             Button(
                 onClick = { onConfirm(password, allowPrinting, allowCopying, outTitle) },
-                enabled = password.length >= 4
+                enabled = password.length >= 6
             ) { Text("Encrypt PDF") }
         },
         dismissButton = {

@@ -40,7 +40,7 @@ class CleanDraftRepository(
             val file = File(document.filePath)
             val canDelete = filesDir == null || WorkspacePathGuard.isAllowedDocumentFile(file, filesDir)
             if (canDelete && file.exists()) {
-                runCatching { file.delete() }
+                SecureFileWiper.secureDelete(file)
             }
         }
         documentDao.deleteDocumentById(document.id)

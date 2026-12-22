@@ -10,9 +10,8 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import com.example.data.local.DocumentEntity
 import com.example.data.local.DocumentStatus
+import com.example.data.local.SecureFileWiper
 import com.example.data.local.WorkspacePathGuard
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
@@ -27,28 +26,22 @@ import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
 import com.tom_roush.pdfbox.pdmodel.graphics.state.RenderingMode
-import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDocumentOutline
-import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
-import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineNode
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDCheckBox
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDChoice
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDRadioButton
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDTextField
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.util.Matrix
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 enum class MarkupKind {
     BLACKOUT,
@@ -194,6 +187,12 @@ data class ScrubWithAuditResult(
     val audit: PrivacyAuditSummary
 )
 
+data class SearchableOcrPdfResult(
+    val document: DocumentEntity,
+    val ocrPagesCount: Int,
+    val preservedVectorPagesCount: Int
+)
+
 enum class ExportImageFormat(
     val label: String,
     val mimeType: String,
@@ -325,7 +324,7 @@ class PdfProToolsEngine(private val context: Context) {
         password: String? = null
     ): List<PdfFormFieldSpec> = withContext(Dispatchers.IO) {
         ensureInit()
-        loadPdf(file, password).use { doc ->
+        loadPdfDocument(file, password).use { doc ->
             val form = doc.documentCatalog.acroForm ?: return@use emptyList()
             val specs = mutableListOf<PdfFormFieldSpec>()
             for (field in form.fieldTree) {
@@ -398,7 +397,7 @@ class PdfProToolsEngine(private val context: Context) {
         val byName = values.associateBy { it.fullyQualifiedName }
 
         try {
-            loadPdf(inputFile, password).use { doc ->
+            loadPdfDocument(inputFile, password).use { doc ->
                 val form = doc.documentCatalog.acroForm
                     ?: throw IllegalStateException("This PDF does not contain an interactive AcroForm.")
                 for (field in form.fieldTree) {
@@ -495,7 +494,7 @@ class PdfProToolsEngine(private val context: Context) {
         stripScriptsAndLinks: Boolean = true,
         password: String? = null
     ) {
-        loadPdf(inputFile, password).use { doc ->
+        loadPdfDocument(inputFile, password).use { doc ->
             val catalog = doc.documentCatalog
             if (stripMetadata) {
                 val info = doc.documentInformation
@@ -546,63 +545,81 @@ class PdfProToolsEngine(private val context: Context) {
         file: File,
         pageIndex: Int,
         password: String? = null
+    ): List<PageMarkupBox> = detectPiiBoxes(file, targetPageIndex = pageIndex, password = password)
+
+    suspend fun detectPiiBoxesAllPages(
+        file: File,
+        password: String? = null
+    ): List<PageMarkupBox> = detectPiiBoxes(file, targetPageIndex = null, password = password)
+
+    private suspend fun detectPiiBoxes(
+        file: File,
+        targetPageIndex: Int?,
+        password: String? = null
     ): List<PageMarkupBox> = withContext(Dispatchers.IO) {
         ensureInit()
         var tempDecrypted: File? = null
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         try {
-            val target = resolveDecryptedTemp(file, password)?.also { tempDecrypted = it } ?: file
+            val target = createDecryptedTempPdf(file, password, cacheTempDir, prefix = "imgexp_")
+                ?.also { tempDecrypted = it }
+                ?: file
 
             ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { renderer ->
                     if (renderer.pageCount <= 0) return@withContext emptyList()
-                    val safeIdx = pageIndex.coerceIn(0, renderer.pageCount - 1)
-                    renderer.openPage(safeIdx).use { page ->
-                        val bmpSize = PdfBitmapSizer.calculatePageRenderSize(
-                            pageWidth = page.width,
-                            pageHeight = page.height,
-                            targetWidthPx = 1400
-                        )
-                        val bmpW = bmpSize.width
-                        val bmpH = bmpSize.height
-                        val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-                        val visionText = try {
-                            bmp.eraseColor(Color.WHITE)
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            recognizeVisionText(recognizer, bmp)
-                        } finally {
-                            bmp.recycle()
-                        }
+                    val indices = if (targetPageIndex != null) {
+                        listOf(targetPageIndex.coerceIn(0, renderer.pageCount - 1))
+                    } else {
+                        (0 until renderer.pageCount).toList()
+                    }
+                    val boxes = mutableListOf<PageMarkupBox>()
+                    for (safeIdx in indices) {
+                        renderer.openPage(safeIdx).use { page ->
+                            val bmpSize = PdfBitmapSizer.calculatePageRenderSize(
+                                pageWidth = page.width,
+                                pageHeight = page.height,
+                                targetWidthPx = 1400
+                            )
+                            val bmpW = bmpSize.width
+                            val bmpH = bmpSize.height
+                            val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                            val visionText = try {
+                                bmp.eraseColor(Color.WHITE)
+                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                recognizeVisionText(recognizer, bmp)
+                            } finally {
+                                bmp.recycle()
+                            }
 
-                        val boxes = mutableListOf<PageMarkupBox>()
-                        visionText.textBlocks.forEach { block ->
-                            block.lines.forEach { line ->
-                                val txt = line.text
-                                val label = matchPiiCategory(txt)
-                                val rect = line.boundingBox
-                                if (label != null && rect != null) {
-                                    boxes.add(
-                                        PageMarkupBox(
-                                            id = "pii_${safeIdx}_${boxes.size}_${System.nanoTime()}",
-                                            pageIndex = safeIdx,
-                                            kind = MarkupKind.BLACKOUT,
-                                            normLeft = (rect.left.toFloat() / bmpW).coerceIn(0f, 1f),
-                                            normTop = (rect.top.toFloat() / bmpH).coerceIn(0f, 1f),
-                                            normRight = (rect.right.toFloat() / bmpW).coerceIn(0f, 1f),
-                                            normBottom = (rect.bottom.toFloat() / bmpH).coerceIn(0f, 1f),
-                                            label = label
+                            visionText.textBlocks.forEach { block ->
+                                block.lines.forEach { line ->
+                                    val label = matchPiiCategoryLine(line.text)
+                                    val rect = line.boundingBox
+                                    if (label != null && rect != null) {
+                                        boxes.add(
+                                            PageMarkupBox(
+                                                id = "pii_${safeIdx}_${boxes.size}_${System.nanoTime()}",
+                                                pageIndex = safeIdx,
+                                                kind = MarkupKind.BLACKOUT,
+                                                normLeft = (rect.left.toFloat() / bmpW).coerceIn(0f, 1f),
+                                                normTop = (rect.top.toFloat() / bmpH).coerceIn(0f, 1f),
+                                                normRight = (rect.right.toFloat() / bmpW).coerceIn(0f, 1f),
+                                                normBottom = (rect.bottom.toFloat() / bmpH).coerceIn(0f, 1f),
+                                                label = label
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                             }
                         }
-                        boxes
                     }
+                    boxes
                 }
             }
         } finally {
             recognizer.close()
-            tempDecrypted?.delete()
+            SecureFileWiper.secureDelete(tempDecrypted)
         }
     }
 
@@ -625,7 +642,9 @@ class PdfProToolsEngine(private val context: Context) {
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         val matches = mutableListOf<PageMarkupBox>()
         try {
-            val target = resolveDecryptedTemp(file, password)?.also { tempDecrypted = it } ?: file
+            val target = createDecryptedTempPdf(file, password, cacheTempDir, prefix = "imgexp_")
+                ?.also { tempDecrypted = it }
+                ?: file
             ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { renderer ->
                     for (pageIdx in 0 until renderer.pageCount) {
@@ -721,7 +740,7 @@ class PdfProToolsEngine(private val context: Context) {
             matches
         } finally {
             recognizer.close()
-            tempDecrypted?.delete()
+            SecureFileWiper.secureDelete(tempDecrypted)
         }
     }
 
@@ -739,7 +758,7 @@ class PdfProToolsEngine(private val context: Context) {
         val byPage = markups.groupBy { it.pageIndex }
 
         try {
-            loadPdf(inputFile, password).use { sourceDoc ->
+            loadPdfDocument(inputFile, password).use { sourceDoc ->
             if (sourceDoc.numberOfPages <= 0) {
                 throw IllegalStateException("PDF has 0 pages.")
             }
@@ -781,7 +800,9 @@ class PdfProToolsEngine(private val context: Context) {
                 // Render blackout pages to flattened bitmaps while keeping untouched pages vector
                 var tempDecrypted: File? = null
                 try {
-                    val rendererFile = resolveDecryptedTemp(inputFile, password)?.also { tempDecrypted = it } ?: inputFile
+                    val rendererFile = createDecryptedTempPdf(inputFile, password, cacheTempDir, prefix = "imgexp_")
+                        ?.also { tempDecrypted = it }
+                        ?: inputFile
                     ParcelFileDescriptor.open(rendererFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                         PdfRenderer(pfd).use { renderer ->
                             if (renderer.pageCount <= 0) {
@@ -882,7 +903,7 @@ class PdfProToolsEngine(private val context: Context) {
                         }
                     }
                 } finally {
-                    tempDecrypted?.delete()
+                    SecureFileWiper.secureDelete(tempDecrypted)
                 }
             }
         }
@@ -903,101 +924,133 @@ class PdfProToolsEngine(private val context: Context) {
         inputFile: File,
         outputTitle: String,
         password: String? = null
-    ): DocumentEntity = withContext(Dispatchers.IO) {
+    ): SearchableOcrPdfResult = withContext(Dispatchers.IO) {
         ensureInit()
         val cleanTitle = WorkspacePathGuard.sanitizeDisplayTitle(outputTitle, fallback = "Searchable_OCR_PDF")
         val destFile = createUniqueWorkspaceFile(cleanTitle)
         var tempDecrypted: File? = null
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         val fullTranscript = StringBuilder()
+        var ocrPagesCount = 0
+        var preservedVectorPagesCount = 0
 
         try {
-            val target = resolveDecryptedTemp(inputFile, password)?.also { tempDecrypted = it } ?: inputFile
+            val target = createDecryptedTempPdf(inputFile, password, cacheTempDir, prefix = "ocrpdf_")
+                ?.also { tempDecrypted = it }
+                ?: inputFile
 
-            ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                PdfRenderer(pfd).use { renderer ->
-                    if (renderer.pageCount <= 0) {
-                        throw IllegalStateException("PDF has 0 pages.")
-                    }
-                    PDDocument().use { outDoc ->
-                        val ocrFont = UnicodePdfFontHelper.loadUiSans(context, outDoc)
-                        for (idx in 0 until renderer.pageCount) {
-                            renderer.openPage(idx).use { rPage ->
-                                val bmpSize = PdfBitmapSizer.calculatePageRenderSize(
-                                    pageWidth = rPage.width,
-                                    pageHeight = rPage.height,
-                                    targetWidthPx = 1400
-                                )
-                                val bmpW = bmpSize.width
-                                val bmpH = bmpSize.height
-                                val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-                                try {
-                                    bmp.eraseColor(Color.WHITE)
-                                    rPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            loadPdfDocument(inputFile, password).use { sourceDoc ->
+                if (sourceDoc.numberOfPages <= 0) {
+                    throw IllegalStateException("PDF has 0 pages.")
+                }
+                val stripper = PDFTextStripper()
+                ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    PdfRenderer(pfd).use { renderer ->
+                        PDDocument().use { outDoc ->
+                            val ocrFont = UnicodePdfFontHelper.loadUiSans(context, outDoc)
+                            for (idx in 0 until sourceDoc.numberOfPages) {
+                                val embeddedText = runCatching {
+                                    stripper.startPage = idx + 1
+                                    stripper.endPage = idx + 1
+                                    stripper.getText(sourceDoc).trim()
+                                }.getOrDefault("")
 
-                                    val visionText = recognizeVisionText(recognizer, bmp)
-                                    if (visionText.text.isNotBlank()) {
-                                        fullTranscript.append("--- Page ${idx + 1} ---\n")
-                                            .append(visionText.text.trim())
-                                            .append("\n\n")
-                                    }
+                                // Keep pages that already carry real embedded text as lossless vector pages
+                                // instead of degrading them to JPEG bitmaps.
+                                if (embeddedText.count { !it.isWhitespace() } >= 20) {
+                                    importPagePreservingResources(outDoc, sourceDoc.getPage(idx))
+                                    preservedVectorPagesCount++
+                                    fullTranscript.append("--- Page ${idx + 1} ---\n")
+                                        .append(embeddedText)
+                                        .append("\n\n")
+                                    continue
+                                }
 
-                                    val pageRect = PDRectangle(rPage.width.toFloat(), rPage.height.toFloat())
-                                    val newPage = PDPage(pageRect)
-                                    outDoc.addPage(newPage)
-                                    val pdImg = JPEGFactory.createFromImage(outDoc, bmp, 0.86f)
+                                if (idx !in 0 until renderer.pageCount) {
+                                    importPagePreservingResources(outDoc, sourceDoc.getPage(idx))
+                                    preservedVectorPagesCount++
+                                    continue
+                                }
 
-                                    PDPageContentStream(outDoc, newPage).use { cs ->
-                                        // 1) Draw visible page scan
-                                        cs.drawImage(pdImg, 0f, 0f, pageRect.width, pageRect.height)
+                                renderer.openPage(idx).use { rPage ->
+                                    val bmpSize = PdfBitmapSizer.calculatePageRenderSize(
+                                        pageWidth = rPage.width,
+                                        pageHeight = rPage.height,
+                                        targetWidthPx = 1400
+                                    )
+                                    val bmpW = bmpSize.width
+                                    val bmpH = bmpSize.height
+                                    val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                                    try {
+                                        bmp.eraseColor(Color.WHITE)
+                                        rPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
-                                        // 2) Draw invisible searchable OCR text layer matching line coordinates
-                                        cs.setRenderingMode(RenderingMode.NEITHER)
-                                        val scaleX = pageRect.width / bmpW.toFloat()
-                                        val scaleY = pageRect.height / bmpH.toFloat()
-
-                                        visionText.textBlocks.forEach { block ->
-                                            block.lines.forEach { line ->
-                                                val box = line.boundingBox ?: return@forEach
-                                                val cleanText = UnicodePdfFontHelper.safePdfText(ocrFont, line.text)
-                                                if (cleanText.isBlank()) return@forEach
-
-                                                val boxHeightPt = (box.height() * scaleY).coerceIn(6f, 72f)
-                                                val boxWidthPt = (box.width() * scaleX).coerceAtLeast(4f)
-                                                val fontSize = (boxHeightPt * 0.82f).coerceIn(5f, 64f)
-                                                val textW = runCatching { ocrFont.getStringWidth(cleanText) / 1000f * fontSize }
-                                                    .getOrDefault(cleanText.length * fontSize * 0.52f)
-                                                val horizScale = if (textW > 1f) ((boxWidthPt / textW) * 100f).coerceIn(30f, 220f) else 100f
-
-                                                val maxPdfX = (pageRect.width - 4f).coerceAtLeast(0f)
-                                                val maxPdfY = (pageRect.height - 4f).coerceAtLeast(2f)
-                                                val pdfX = (box.left * scaleX).coerceIn(0f, maxPdfX)
-                                                val pdfY = (pageRect.height - (box.bottom * scaleY)).coerceIn(2f, maxPdfY)
-
-                                                cs.beginText()
-                                                cs.setFont(ocrFont, fontSize)
-                                                cs.setHorizontalScaling(horizScale)
-                                                cs.newLineAtOffset(pdfX, pdfY)
-                                                cs.showText(cleanText)
-                                                cs.endText()
-                                            }
+                                        val visionText = recognizeVisionText(recognizer, bmp)
+                                        if (visionText.text.isNotBlank()) {
+                                            fullTranscript.append("--- Page ${idx + 1} ---\n")
+                                                .append(visionText.text.trim())
+                                                .append("\n\n")
                                         }
-                                        cs.setRenderingMode(RenderingMode.FILL)
+
+                                        val pageRect = PDRectangle(rPage.width.toFloat(), rPage.height.toFloat())
+                                        val newPage = PDPage(pageRect)
+                                        outDoc.addPage(newPage)
+                                        val pdImg = JPEGFactory.createFromImage(outDoc, bmp, 0.86f)
+
+                                        PDPageContentStream(outDoc, newPage).use { cs ->
+                                            // 1) Draw visible page scan
+                                            cs.drawImage(pdImg, 0f, 0f, pageRect.width, pageRect.height)
+
+                                            // 2) Draw invisible searchable OCR text layer matching line coordinates
+                                            cs.setRenderingMode(RenderingMode.NEITHER)
+                                            val scaleX = pageRect.width / bmpW.toFloat()
+                                            val scaleY = pageRect.height / bmpH.toFloat()
+
+                                            visionText.textBlocks.forEach { block ->
+                                                block.lines.forEach { line ->
+                                                    val box = line.boundingBox ?: return@forEach
+                                                    val cleanText = UnicodePdfFontHelper.safePdfText(ocrFont, line.text)
+                                                    if (cleanText.isBlank()) return@forEach
+
+                                                    val boxHeightPt = (box.height() * scaleY).coerceIn(6f, 72f)
+                                                    val boxWidthPt = (box.width() * scaleX).coerceAtLeast(4f)
+                                                    val fontSize = (boxHeightPt * 0.82f).coerceIn(5f, 64f)
+                                                    val textW = runCatching { ocrFont.getStringWidth(cleanText) / 1000f * fontSize }
+                                                        .getOrDefault(cleanText.length * fontSize * 0.52f)
+                                                    val horizScale = if (textW > 1f) ((boxWidthPt / textW) * 100f).coerceIn(30f, 220f) else 100f
+
+                                                    val maxPdfX = (pageRect.width - 4f).coerceAtLeast(0f)
+                                                    val maxPdfY = (pageRect.height - 4f).coerceAtLeast(2f)
+                                                    val pdfX = (box.left * scaleX).coerceIn(0f, maxPdfX)
+                                                    val pdfY = (pageRect.height - (box.bottom * scaleY)).coerceIn(2f, maxPdfY)
+
+                                                    cs.beginText()
+                                                    cs.setFont(ocrFont, fontSize)
+                                                    cs.setHorizontalScaling(horizScale)
+                                                    cs.newLineAtOffset(pdfX, pdfY)
+                                                    cs.showText(cleanText)
+                                                    cs.endText()
+                                                }
+                                            }
+                                            cs.setRenderingMode(RenderingMode.FILL)
+                                        }
+                                        ocrPagesCount++
+                                    } finally {
+                                        bmp.recycle()
                                     }
-                                } finally {
-                                    bmp.recycle()
                                 }
                             }
+                            copyDocumentOutline(sourceDoc, outDoc)
+                            // The rebuilt searchable copy inherits the source
+                            // document's password protection.
+                            outDoc.reapplyPasswordProtection(password)
+                            outDoc.save(destFile)
                         }
-                        // The rebuilt searchable copy inherits the source
-                        // document's password protection.
-                        outDoc.reapplyPasswordProtection(password)
-                        outDoc.save(destFile)
                     }
                 }
             }
             val transcript = fullTranscript.toString().trim()
-            buildEntity(
+            val docEntity = buildEntity(
                 file = destFile,
                 title = cleanTitle,
                 status = DocumentStatus.OCR_PDF,
@@ -1005,12 +1058,17 @@ class PdfProToolsEngine(private val context: Context) {
                 extractedText = transcript,
                 password = password
             )
+            SearchableOcrPdfResult(
+                document = docEntity,
+                ocrPagesCount = ocrPagesCount,
+                preservedVectorPagesCount = preservedVectorPagesCount
+            )
         } catch (t: Throwable) {
             runCatching { destFile.delete() }
             throw t
         } finally {
             recognizer.close()
-            tempDecrypted?.delete()
+            SecureFileWiper.secureDelete(tempDecrypted)
         }
     }
 
@@ -1028,7 +1086,7 @@ class PdfProToolsEngine(private val context: Context) {
         val destFile = createUniqueWorkspaceFile(cleanTitle)
 
         try {
-            loadPdf(inputFile, password).use { doc ->
+            loadPdfDocument(inputFile, password).use { doc ->
             val total = doc.numberOfPages
             if (total <= 0) {
                 throw IllegalStateException("PDF has 0 pages.")
@@ -1134,7 +1192,7 @@ class PdfProToolsEngine(private val context: Context) {
         val countedImageStreams = mutableSetOf<COSStream>()
 
         try {
-            loadPdf(inputFile, password).use { doc ->
+            loadPdfDocument(inputFile, password).use { doc ->
                 for (page in doc.pages) {
                     val resources = page.resources ?: continue
                     for (name in resources.xObjectNames.toList()) {
@@ -1226,7 +1284,9 @@ class PdfProToolsEngine(private val context: Context) {
         val outFile = File(targetDir, "${safeBase}_p${pageIndex + 1}_${WorkspacePathGuard.nextUniqueSuffix()}.${format.extension}")
         var tempDecrypted: File? = null
         try {
-            val target = resolveDecryptedTemp(inputFile, password)?.also { tempDecrypted = it } ?: inputFile
+            val target = createDecryptedTempPdf(inputFile, password, cacheTempDir, prefix = "imgexp_")
+                ?.also { tempDecrypted = it }
+                ?: inputFile
             ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { renderer ->
                     if (renderer.pageCount <= 0) throw IllegalStateException("PDF has no pages.")
@@ -1255,7 +1315,7 @@ class PdfProToolsEngine(private val context: Context) {
             runCatching { outFile.delete() }
             throw t
         } finally {
-            tempDecrypted?.delete()
+            SecureFileWiper.secureDelete(tempDecrypted)
         }
     }
 
@@ -1279,7 +1339,9 @@ class PdfProToolsEngine(private val context: Context) {
         val zipFile = File(targetDir, "${safeBase}_images_${WorkspacePathGuard.nextUniqueSuffix()}.zip")
         var tempDecrypted: File? = null
         try {
-            val target = resolveDecryptedTemp(inputFile, password)?.also { tempDecrypted = it } ?: inputFile
+            val target = createDecryptedTempPdf(inputFile, password, cacheTempDir, prefix = "imgexp_")
+                ?.also { tempDecrypted = it }
+                ?: inputFile
             ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { renderer ->
                     if (renderer.pageCount <= 0) throw IllegalStateException("PDF has no pages.")
@@ -1319,22 +1381,7 @@ class PdfProToolsEngine(private val context: Context) {
             runCatching { zipFile.delete() }
             throw t
         } finally {
-            tempDecrypted?.delete()
-        }
-    }
-
-    private fun resolveDecryptedTemp(inputFile: File, password: String?): File? {
-        if (password.isNullOrEmpty()) return null
-        val tmp = File(cacheTempDir, "imgexp_${System.nanoTime()}.pdf")
-        try {
-            PDDocument.load(inputFile, password).use { doc ->
-                doc.isAllSecurityToBeRemoved = true
-                doc.save(tmp)
-            }
-            return tmp
-        } catch (t: Throwable) {
-            runCatching { tmp.delete() }
-            throw t
+            SecureFileWiper.secureDelete(tempDecrypted)
         }
     }
 
@@ -1358,87 +1405,6 @@ class PdfProToolsEngine(private val context: Context) {
         return false
     }
 
-    /**
-     * PDDocument.importPage() shallow-copies the page dictionary, which drops
-     * /Resources inherited from the parent /Pages node; the imported page then
-     * renders blank (pdfbox-android logs a warning about this from inside its own
-     * importPage, and its Splitter compensates in the same way). Re-attach the
-     * resolved inherited resources after importing.
-     */
-    private fun importPagePreservingResources(outDoc: PDDocument, sourcePage: PDPage): PDPage {
-        val imported = outDoc.importPage(sourcePage)
-        if (!sourcePage.cosObject.containsKey(COSName.RESOURCES)) {
-            val inherited = sourcePage.resources
-            if (inherited != null) {
-                imported.setResources(inherited)
-            }
-        }
-        return imported
-    }
-
-    private fun loadPdf(file: File, password: String?): PDDocument {
-        return if (!password.isNullOrEmpty()) {
-            PDDocument.load(file, password)
-        } else {
-            PDDocument.load(file)
-        }
-    }
-
-    private fun copyDocumentOutline(sourceDoc: PDDocument, outDoc: PDDocument) {
-        val srcOutline = runCatching { sourceDoc.documentCatalog.documentOutline }.getOrNull() ?: return
-        if (!srcOutline.hasChildren()) return
-        val sourcePages = sourceDoc.pages.toList()
-        val destOutline = PDDocumentOutline()
-        copyOutlineChildren(srcOutline, destOutline, sourceDoc, sourcePages, outDoc)
-        if (destOutline.hasChildren()) {
-            outDoc.documentCatalog.documentOutline = destOutline
-        }
-    }
-
-    private fun copyOutlineChildren(
-        srcParent: PDOutlineNode,
-        dstParent: PDOutlineNode,
-        sourceDoc: PDDocument,
-        sourcePages: List<PDPage>,
-        outDoc: PDDocument
-    ) {
-        for (srcItem in srcParent.children()) {
-            val title = srcItem.title ?: continue
-            val cloned = PDOutlineItem().apply {
-                this.title = title
-                this.isBold = srcItem.isBold
-                this.isItalic = srcItem.isItalic
-            }
-            val destPage = runCatching { srcItem.findDestinationPage(sourceDoc) }.getOrNull()
-            if (destPage != null) {
-                val pageIndex = sourcePages.indexOf(destPage)
-                if (pageIndex in 0 until outDoc.numberOfPages) {
-                    cloned.setDestination(outDoc.getPage(pageIndex))
-                }
-            }
-            dstParent.addLast(cloned)
-            if (srcItem.hasChildren()) {
-                copyOutlineChildren(srcItem, cloned, sourceDoc, sourcePages, outDoc)
-            }
-        }
-    }
-
-    private fun matchPiiCategory(lineText: String): String? = matchPiiCategoryLine(lineText)
-
-    private suspend fun recognizeVisionText(
-        recognizer: com.google.mlkit.vision.text.TextRecognizer,
-        bitmap: Bitmap
-    ): Text = suspendCancellableCoroutine { cont ->
-        val image = InputImage.fromBitmap(bitmap, 0)
-        recognizer.process(image)
-            .addOnSuccessListener { result ->
-                if (cont.isActive) cont.resume(result)
-            }
-            .addOnFailureListener { exc ->
-                if (cont.isActive) cont.resumeWithException(exc)
-            }
-    }
-
     private fun buildEntity(
         file: File,
         title: String,
@@ -1450,7 +1416,7 @@ class PdfProToolsEngine(private val context: Context) {
         var pageCount = 0
         var isEncrypted = false
         runCatching {
-            loadPdf(file, password).use { doc ->
+            loadPdfDocument(file, password).use { doc ->
                 pageCount = doc.numberOfPages
                 isEncrypted = !password.isNullOrEmpty()
             }
@@ -1460,26 +1426,13 @@ class PdfProToolsEngine(private val context: Context) {
             filePath = file.absolutePath,
             fileSizeBytes = file.length(),
             pageCount = pageCount,
-            sha256 = computeSha256(file),
+            sha256 = computeSha256Hex(file),
             status = (if (isEncrypted) DocumentStatus.LOCKED else status).name,
             isEncrypted = isEncrypted,
             isSigned = false,
             hasOcrText = hasOcrText,
             extractedText = extractedText
         )
-    }
-
-    private fun computeSha256(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buf = ByteArray(8192)
-            var read = input.read(buf)
-            while (read > 0) {
-                digest.update(buf, 0, read)
-                read = input.read(buf)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun createUniqueWorkspaceFile(baseTitle: String): File {

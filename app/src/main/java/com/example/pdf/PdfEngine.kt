@@ -16,12 +16,11 @@ import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import com.example.data.local.DocumentEntity
 import com.example.data.local.DocumentStatus
+import com.example.data.local.SecureFileWiper
 import com.example.data.local.WorkspacePathGuard
-import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
-import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.multipdf.PDFMergerUtility
 import com.tom_roush.pdfbox.multipdf.Splitter
@@ -37,16 +36,12 @@ import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
 import com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
-import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 sealed class PageRenderResult {
     data class Success(val bitmap: Bitmap, val pageCount: Int) : PageRenderResult()
@@ -401,14 +396,11 @@ class PdfEngine(private val context: Context) {
         try {
             val renderTarget = if (!password.isNullOrEmpty()) {
                 ensurePdfBoxInitialized()
-                val tmp = File(cacheTempDir, "unlock_${System.nanoTime()}.pdf")
-                tempDecrypted = tmp
-                PDDocument.load(file, password).use { doc ->
-                    doc.isAllSecurityToBeRemoved = true
-                    doc.save(tmp)
-                }
-                tmp
+                createDecryptedTempPdf(file, password, cacheTempDir, prefix = "unlock_")
+                    ?.also { tempDecrypted = it }
+                    ?: file
             } else {
+                SecureFileWiper.sweepStaleFiles(cacheTempDir)
                 file
             }
 
@@ -444,7 +436,7 @@ class PdfEngine(private val context: Context) {
         } catch (e: Exception) {
             PageRenderResult.Error(e.message ?: "Unable to render PDF page.")
         } finally {
-            tempDecrypted?.delete()
+            SecureFileWiper.secureDelete(tempDecrypted)
         }
     }
 
@@ -697,7 +689,7 @@ class PdfEngine(private val context: Context) {
         outputTitle: String
     ): DocumentEntity = withContext(Dispatchers.IO) {
         ensurePdfBoxInitialized()
-        require(userPassword.length >= 4) { "Password must be at least 4 characters." }
+        require(userPassword.length >= 6) { "Password must be at least 6 characters." }
         val cleanTitle = WorkspacePathGuard.sanitizeDisplayTitle(outputTitle, fallback = "Protected_Document")
         val destFile = createUniqueWorkspaceFile(cleanTitle)
 
@@ -799,17 +791,9 @@ class PdfEngine(private val context: Context) {
         var tempDecrypted: File? = null
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         try {
-            val targetFile = if (!password.isNullOrEmpty()) {
-                val tmp = File(cacheTempDir, "ocr_${System.nanoTime()}.pdf")
-                tempDecrypted = tmp
-                PDDocument.load(inputFile, password).use { doc ->
-                    doc.isAllSecurityToBeRemoved = true
-                    doc.save(tmp)
-                }
-                tmp
-            } else {
-                inputFile
-            }
+            val targetFile = createDecryptedTempPdf(inputFile, password, cacheTempDir, prefix = "ocr_")
+                ?.also { tempDecrypted = it }
+                ?: inputFile
 
             val builder = StringBuilder()
             var scannedCount = 0
@@ -838,7 +822,7 @@ class PdfEngine(private val context: Context) {
                             val pageText = try {
                                 bmp.eraseColor(Color.WHITE)
                                 page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                recognizeTextFromBitmap(recognizer, bmp)
+                                recognizeVisionText(recognizer, bmp).text
                             } finally {
                                 bmp.recycle()
                             }
@@ -859,7 +843,7 @@ class PdfEngine(private val context: Context) {
             )
         } finally {
             recognizer.close()
-            tempDecrypted?.delete()
+            SecureFileWiper.secureDelete(tempDecrypted)
         }
     }
 
@@ -892,7 +876,7 @@ class PdfEngine(private val context: Context) {
             ?: throw IllegalStateException("Could not decode image.")
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         try {
-            recognizeTextFromBitmap(recognizer, bitmap).trim()
+            recognizeVisionText(recognizer, bitmap).text.trim()
         } finally {
             bitmap.recycle()
             recognizer.close()
@@ -957,20 +941,6 @@ class PdfEngine(private val context: Context) {
         }
     }
 
-    private suspend fun recognizeTextFromBitmap(
-        recognizer: com.google.mlkit.vision.text.TextRecognizer,
-        bitmap: Bitmap
-    ): String = suspendCancellableCoroutine { cont ->
-        val image = InputImage.fromBitmap(bitmap, 0)
-        recognizer.process(image)
-            .addOnSuccessListener { result ->
-                if (cont.isActive) cont.resume(result.text)
-            }
-            .addOnFailureListener { exc ->
-                if (cont.isActive) cont.resumeWithException(exc)
-            }
-    }
-
     private fun hasPdfMagicHeader(file: File): Boolean {
         if (!file.exists() || file.length() < 5) return false
         return try {
@@ -1021,7 +991,7 @@ class PdfEngine(private val context: Context) {
             filePath = file.absolutePath,
             fileSizeBytes = file.length(),
             pageCount = pageCount,
-            sha256 = computeSha256(file),
+            sha256 = computeSha256Hex(file),
             status = effectiveStatus.name,
             isEncrypted = isEncrypted,
             isSigned = isSigned || status == DocumentStatus.SIGNED
@@ -1037,19 +1007,6 @@ class PdfEngine(private val context: Context) {
         } catch (_: Exception) {
             0
         }
-    }
-
-    private fun computeSha256(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buf = ByteArray(8192)
-            var read = input.read(buf)
-            while (read > 0) {
-                digest.update(buf, 0, read)
-                read = input.read(buf)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun decodeScaledBitmap(uri: Uri, maxDimension: Int): Bitmap? {
@@ -1075,32 +1032,6 @@ class PdfEngine(private val context: Context) {
         return BitmapExifHelper.applyExifOrientation(context, uri, rawDecoded)
     }
 
-    private fun loadPdfDocument(file: File, password: String?): PDDocument {
-        return if (!password.isNullOrEmpty()) {
-            PDDocument.load(file, password)
-        } else {
-            PDDocument.load(file)
-        }
-    }
-
-    /**
-     * PDDocument.importPage() shallow-copies the page dictionary, which drops
-     * /Resources inherited from the parent /Pages node; the imported page then
-     * renders blank (pdfbox-android logs a warning about this from inside its own
-     * importPage, and its Splitter compensates in the same way). Re-attach the
-     * resolved inherited resources after importing.
-     */
-    private fun importPagePreservingResources(outDoc: PDDocument, sourcePage: PDPage): PDPage {
-        val imported = outDoc.importPage(sourcePage)
-        if (!sourcePage.cosObject.containsKey(COSName.RESOURCES)) {
-            val inherited = sourcePage.resources
-            if (inherited != null) {
-                imported.setResources(inherited)
-            }
-        }
-        return imported
-    }
-
     private fun resolveDisplayName(uri: Uri): String? {
         context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
@@ -1111,14 +1042,8 @@ class PdfEngine(private val context: Context) {
         return uri.lastPathSegment?.substringAfterLast('/')
     }
 
-    private fun ensurePdfExtension(name: String): String =
-        if (name.lowercase(Locale.US).endsWith(".pdf")) name else "$name.pdf"
-
     private fun createUniqueWorkspaceFile(baseTitle: String): File {
         val safeName = WorkspacePathGuard.sanitizeFileName(baseTitle, fallback = "Document")
         return File(workspaceDir, "${safeName}_${WorkspacePathGuard.nextUniqueSuffix()}.pdf")
     }
-
-    private fun sanitizePdfAscii(text: String): String =
-        text.map { ch -> if (ch.code in 32..126) ch else ' ' }.joinToString("")
 }

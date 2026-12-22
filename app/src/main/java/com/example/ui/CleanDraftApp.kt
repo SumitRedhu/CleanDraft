@@ -551,8 +551,10 @@ fun CleanDraftApp(
                                     StudioTab.PRIVACY -> PrivacyShieldScreen(
                                         uiState = uiState,
                                         viewModel = viewModel,
-                                        onExportWorkspaceManifest = {
-                                            viewModel.buildPortableWorkspaceManifestJson { json ->
+                                        onExportWorkspaceManifest = { includeOcr ->
+                                            viewModel.buildPortableWorkspaceManifestJson(
+                                                includeOcrTranscripts = includeOcr
+                                            ) { json ->
                                                 viewModel.prepareTextExport(json)
                                                 launchSystemPicker {
                                                     createJsonLauncher.launch("CleanDraft_Local_Backup.json")

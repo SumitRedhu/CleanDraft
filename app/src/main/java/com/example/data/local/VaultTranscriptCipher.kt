@@ -3,16 +3,21 @@ package com.example.data.local
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.security.KeyStore
-import java.security.KeyStoreException
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+class VaultCipherException(message: String, cause: Throwable? = null) :
+    IllegalStateException(message, cause)
+
 /**
  * Encrypts OCR / extracted text transcripts before persisting them in Room
  * SQLite using an app-bound AES-256-GCM key stored in AndroidKeyStore.
+ *
+ * Fails closed: if the key cannot be obtained or encryption fails, throws
+ * [VaultCipherException] rather than silently storing plaintext on disk.
  *
  * Pre-existing plaintext rows (which lack the ENCv1 prefix) remain readable
  * on load and are transparently encrypted on the next insert/update.
@@ -25,7 +30,10 @@ class VaultTranscriptCipher(
     fun encrypt(plainText: String): String {
         if (plainText.isEmpty()) return ""
         if (plainText.startsWith(PREFIX)) return plainText
-        val key = keyProvider() ?: return plainText
+        val key = keyProvider()
+            ?: throw VaultCipherException(
+                "Android Keystore encryption key unavailable; transcript cannot be persisted safely."
+            )
         return try {
             val iv = ByteArray(GCM_IV_LENGTH)
             secureRandom.nextBytes(iv)
@@ -34,8 +42,8 @@ class VaultTranscriptCipher(
             cipher.updateAAD(AAD)
             val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
             "$PREFIX${bytesToHex(iv)}:${bytesToHex(cipherBytes)}"
-        } catch (_: Exception) {
-            plainText
+        } catch (t: Throwable) {
+            throw VaultCipherException("Failed to encrypt OCR transcript in Android Keystore.", t)
         }
     }
 
@@ -116,9 +124,6 @@ class VaultTranscriptCipher(
                     val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
                     keyGen.init(spec)
                     keyGen.generateKey().also { cachedKey = it }
-                } catch (_: KeyStoreException) {
-                    // AndroidKeyStore is absent in JVM/Robolectric test environments.
-                    null
                 } catch (_: Exception) {
                     null
                 }
