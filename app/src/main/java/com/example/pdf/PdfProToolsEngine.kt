@@ -1,4 +1,4 @@
-package com.example.pdf
+package com.example
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -13,6 +13,7 @@ import com.example.data.local.DocumentStatus
 import com.example.data.local.SecureFileWiper
 import com.example.data.local.WorkspacePathGuard
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.cos.COSName
@@ -1082,124 +1083,153 @@ class PdfProToolsEngine(private val context: Context) {
         val cleanTitle = WorkspacePathGuard.sanitizeDisplayTitle(outputTitle, fallback = "Searchable_OCR_PDF")
         val destFile = createUniqueWorkspaceFile(cleanTitle)
         var tempDecrypted: File? = null
-        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        // Lazily create the recognizer on the first page that actually needs
+        // OCR. Fully digital PDFs then never initialize ML Kit / play services
+        // at all — which also keeps JVM unit tests free of the GMS runtime.
+        var recognizer: TextRecognizer? = null
         val fullTranscript = StringBuilder()
         var ocrPagesCount = 0
         var preservedVectorPagesCount = 0
 
         try {
-            val target = createDecryptedTempPdf(inputFile, password, cacheTempDir, prefix = "ocrpdf_")
-                ?.also { tempDecrypted = it }
-                ?: inputFile
-
             loadPdfDocument(inputFile, password).use { sourceDoc ->
                 if (sourceDoc.numberOfPages <= 0) {
                     throw IllegalStateException("PDF has 0 pages.")
                 }
                 val stripper = PDFTextStripper()
-                ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                    PdfRenderer(pfd).use { renderer ->
-                        PDDocument().use { outDoc ->
-                            val ocrFont = UnicodePdfFontHelper.loadUiSans(context, outDoc)
-                            for (idx in 0 until sourceDoc.numberOfPages) {
-                                val embeddedText = runCatching {
-                                    stripper.startPage = idx + 1
-                                    stripper.endPage = idx + 1
-                                    stripper.getText(sourceDoc).trim()
-                                }.getOrDefault("")
+                // Decide up front which pages already carry real embedded text:
+                // those keep their vector content. A document whose every page
+                // is digital then never opens the raster pipeline at all (and
+                // encrypted all-digital sources skip the decrypted temp copy).
+                val embeddedTexts = (0 until sourceDoc.numberOfPages).map { idx ->
+                    runCatching {
+                        stripper.startPage = idx + 1
+                        stripper.endPage = idx + 1
+                        stripper.getText(sourceDoc).trim()
+                    }.getOrDefault("")
+                }
+                val needsRasterization =
+                    embeddedTexts.any { it.count { !it.isWhitespace() } < 20 }
 
-                                // Keep pages that already carry real embedded text as lossless vector pages
-                                // instead of degrading them to JPEG bitmaps.
-                                if (embeddedText.count { !it.isWhitespace() } >= 20) {
-                                    importPagePreservingResources(outDoc, sourceDoc.getPage(idx))
-                                    preservedVectorPagesCount++
-                                    fullTranscript.append("--- Page ${idx + 1} ---\n")
-                                        .append(embeddedText)
-                                        .append("\n\n")
-                                    continue
-                                }
+                var pfd: ParcelFileDescriptor? = null
+                var renderer: PdfRenderer? = null
+                try {
+                    if (needsRasterization) {
+                        val target = createDecryptedTempPdf(inputFile, password, cacheTempDir, prefix = "ocrpdf_")
+                            ?.also { tempDecrypted = it }
+                            ?: inputFile
+                        val opened = ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY)
+                        pfd = opened
+                        renderer = PdfRenderer(opened)
+                    }
 
-                                if (idx !in 0 until renderer.pageCount) {
-                                    importPagePreservingResources(outDoc, sourceDoc.getPage(idx))
-                                    preservedVectorPagesCount++
-                                    continue
-                                }
+                    PDDocument().use { outDoc ->
+                        val ocrFont = UnicodePdfFontHelper.loadUiSans(context, outDoc)
+                        for (idx in 0 until sourceDoc.numberOfPages) {
+                            val embeddedText = embeddedTexts[idx]
 
-                                renderer.openPage(idx).use { rPage ->
-                                    val bmpSize = PdfBitmapSizer.calculatePageRenderSize(
-                                        pageWidth = rPage.width,
-                                        pageHeight = rPage.height,
-                                        targetWidthPx = 1400
-                                    )
-                                    val bmpW = bmpSize.width
-                                    val bmpH = bmpSize.height
-                                    val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-                                    try {
-                                        bmp.eraseColor(Color.WHITE)
-                                        rPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            // Keep pages that already carry real embedded text as lossless vector pages
+                            // instead of degrading them to JPEG bitmaps.
+                            if (embeddedText.count { !it.isWhitespace() } >= 20) {
+                                importPagePreservingResources(outDoc, sourceDoc.getPage(idx))
+                                preservedVectorPagesCount++
+                                fullTranscript.append("--- Page ${idx + 1} ---\n")
+                                    .append(embeddedText)
+                                    .append("\n\n")
+                                continue
+                            }
 
-                                        val visionText = recognizeVisionText(recognizer, bmp)
-                                        if (visionText.text.isNotBlank()) {
-                                            fullTranscript.append("--- Page ${idx + 1} ---\n")
-                                                .append(visionText.text.trim())
-                                                .append("\n\n")
-                                        }
+                            val pageRenderer = renderer
+                            if (pageRenderer == null || idx !in 0 until pageRenderer.pageCount) {
+                                // The page cannot be rasterized (no renderer was
+                                // needed, or the index is out of its range): keep
+                                // the original vector content instead of
+                                // dropping the page entirely.
+                                importPagePreservingResources(outDoc, sourceDoc.getPage(idx))
+                                preservedVectorPagesCount++
+                                continue
+                            }
 
-                                        val pageRect = PDRectangle(rPage.width.toFloat(), rPage.height.toFloat())
-                                        val newPage = PDPage(pageRect)
-                                        outDoc.addPage(newPage)
-                                        val pdImg = JPEGFactory.createFromImage(outDoc, bmp, 0.86f)
+                            pageRenderer.openPage(idx).use { rPage ->
+                                val bmpSize = PdfBitmapSizer.calculatePageRenderSize(
+                                    pageWidth = rPage.width,
+                                    pageHeight = rPage.height,
+                                    targetWidthPx = 1400
+                                )
+                                val bmpW = bmpSize.width
+                                val bmpH = bmpSize.height
+                                val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                                try {
+                                    bmp.eraseColor(Color.WHITE)
+                                    rPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
-                                        PDPageContentStream(outDoc, newPage).use { cs ->
-                                            // 1) Draw visible page scan
-                                            cs.drawImage(pdImg, 0f, 0f, pageRect.width, pageRect.height)
-
-                                            // 2) Draw invisible searchable OCR text layer matching line coordinates
-                                            cs.setRenderingMode(RenderingMode.NEITHER)
-                                            val scaleX = pageRect.width / bmpW.toFloat()
-                                            val scaleY = pageRect.height / bmpH.toFloat()
-
-                                            visionText.textBlocks.forEach { block ->
-                                                block.lines.forEach { line ->
-                                                    val box = line.boundingBox ?: return@forEach
-                                                    val cleanText = UnicodePdfFontHelper.safePdfText(ocrFont, line.text)
-                                                    if (cleanText.isBlank()) return@forEach
-
-                                                    val boxHeightPt = (box.height() * scaleY).coerceIn(6f, 72f)
-                                                    val boxWidthPt = (box.width() * scaleX).coerceAtLeast(4f)
-                                                    val fontSize = (boxHeightPt * 0.82f).coerceIn(5f, 64f)
-                                                    val textW = runCatching { ocrFont.getStringWidth(cleanText) / 1000f * fontSize }
-                                                        .getOrDefault(cleanText.length * fontSize * 0.52f)
-                                                    val horizScale = if (textW > 1f) ((boxWidthPt / textW) * 100f).coerceIn(30f, 220f) else 100f
-
-                                                    val maxPdfX = (pageRect.width - 4f).coerceAtLeast(0f)
-                                                    val maxPdfY = (pageRect.height - 4f).coerceAtLeast(2f)
-                                                    val pdfX = (box.left * scaleX).coerceIn(0f, maxPdfX)
-                                                    val pdfY = (pageRect.height - (box.bottom * scaleY)).coerceIn(2f, maxPdfY)
-
-                                                    cs.beginText()
-                                                    cs.setFont(ocrFont, fontSize)
-                                                    cs.setHorizontalScaling(horizScale)
-                                                    cs.newLineAtOffset(pdfX, pdfY)
-                                                    cs.showText(cleanText)
-                                                    cs.endText()
-                                                }
-                                            }
-                                            cs.setRenderingMode(RenderingMode.FILL)
-                                        }
-                                        ocrPagesCount++
-                                    } finally {
-                                        bmp.recycle()
+                                    val ocrRecognizer = recognizer
+                                        ?: TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                                            .also { recognizer = it }
+                                    val visionText = recognizeVisionText(ocrRecognizer, bmp)
+                                    if (visionText.text.isNotBlank()) {
+                                        fullTranscript.append("--- Page ${idx + 1} ---\n")
+                                            .append(visionText.text.trim())
+                                            .append("\n\n")
                                     }
+
+                                    val pageRect = PDRectangle(rPage.width.toFloat(), rPage.height.toFloat())
+                                    val newPage = PDPage(pageRect)
+                                    outDoc.addPage(newPage)
+                                    val pdImg = JPEGFactory.createFromImage(outDoc, bmp, 0.86f)
+
+                                    PDPageContentStream(outDoc, newPage).use { cs ->
+                                        // 1) Draw visible page scan
+                                        cs.drawImage(pdImg, 0f, 0f, pageRect.width, pageRect.height)
+
+                                        // 2) Draw invisible searchable OCR text layer matching line coordinates
+                                        cs.setRenderingMode(RenderingMode.NEITHER)
+                                        val scaleX = pageRect.width / bmpW.toFloat()
+                                        val scaleY = pageRect.height / bmpH.toFloat()
+
+                                        visionText.textBlocks.forEach { block ->
+                                            block.lines.forEach { line ->
+                                                val box = line.boundingBox ?: return@forEach
+                                                val cleanText = UnicodePdfFontHelper.safePdfText(ocrFont, line.text)
+                                                if (cleanText.isBlank()) return@forEach
+
+                                                val boxHeightPt = (box.height() * scaleY).coerceIn(6f, 72f)
+                                                val boxWidthPt = (box.width() * scaleX).coerceAtLeast(4f)
+                                                val fontSize = (boxHeightPt * 0.82f).coerceIn(5f, 64f)
+                                                val textW = runCatching { ocrFont.getStringWidth(cleanText) / 1000f * fontSize }
+                                                    .getOrDefault(cleanText.length * fontSize * 0.52f)
+                                                val horizScale = if (textW > 1f) ((boxWidthPt / textW) * 100f).coerceIn(30f, 220f) else 100f
+
+                                                val maxPdfX = (pageRect.width - 4f).coerceAtLeast(0f)
+                                                val maxPdfY = (pageRect.height - 4f).coerceAtLeast(2f)
+                                                val pdfX = (box.left * scaleX).coerceIn(0f, maxPdfX)
+                                                val pdfY = (pageRect.height - (box.bottom * scaleY)).coerceIn(2f, maxPdfY)
+
+                                                cs.beginText()
+                                                cs.setFont(ocrFont, fontSize)
+                                                cs.setHorizontalScaling(horizScale)
+                                                cs.newLineAtOffset(pdfX, pdfY)
+                                                cs.showText(cleanText)
+                                                cs.endText()
+                                            }
+                                        }
+                                        cs.setRenderingMode(RenderingMode.FILL)
+                                    }
+                                    ocrPagesCount++
+                                } finally {
+                                    bmp.recycle()
                                 }
                             }
-                            copyDocumentOutline(sourceDoc, outDoc)
-                            // The rebuilt searchable copy inherits the source
-                            // document's password protection.
-                            outDoc.reapplyPasswordProtection(password)
-                            outDoc.save(destFile)
                         }
+                        copyDocumentOutline(sourceDoc, outDoc)
+                        // The rebuilt searchable copy inherits the source
+                        // document's password protection.
+                        outDoc.reapplyPasswordProtection(password)
+                        outDoc.save(destFile)
                     }
+                } finally {
+                    renderer?.close()
+                    pfd?.close()
                 }
             }
             val transcript = fullTranscript.toString().trim()
@@ -1220,7 +1250,7 @@ class PdfProToolsEngine(private val context: Context) {
             runCatching { destFile.delete() }
             throw t
         } finally {
-            recognizer.close()
+            recognizer?.close()
             SecureFileWiper.secureDelete(tempDecrypted)
         }
     }
