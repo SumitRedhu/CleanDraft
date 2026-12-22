@@ -1,4 +1,4 @@
-package com.example
+package com.example.pdf
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -1041,7 +1041,7 @@ class PdfProToolsEngine(private val context: Context) {
             val stripper = PDFTextStripper()
             var recoverableCharsOnRedactedPages = 0
             var remainingPiiLines = 0
-            val piiCategories = linkedSetOf<String>()
+            val piiCategories = linkedsetOf<String>()
 
             for (pageIdx in 0 until doc.numberOfPages) {
                 val pageText = runCatching {
