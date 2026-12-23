@@ -129,7 +129,7 @@ jobs:
           "$APKSIGNER" verify --print-certs "dist/CleanDraft-${{ steps.meta.outputs.version_name }}.apk"
 
       - name: Upload release build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cleandraft-release-${{ steps.meta.outputs.version_name }}
           path: dist/*
