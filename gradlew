@@ -32,7 +32,7 @@
 #           ksh Gradle
 #
 #       Busybox and similar reduced shells will NOT work, because this script
-#       requires all of these POSIX shell features:
+#       requires all these POSIX shell features:
 #         * functions;
 #         * expansions «$var», «${var}», «${var:-default}», «${var+SET}»,
 #           «${var#prefix}», «${var%suffix}», and «$( cmd )»;
@@ -245,4 +245,19 @@ eval "set -- $(
         tr '\n' ' '
     )" '"$@"'
 
-exec "$JAVACMD" "$@"
+# CI error surfacing: capture Gradle output and, on failure, echo the key
+# error lines as GitHub Actions ::error:: annotations so build/test failures
+# are visible without log access. No effect on successful builds besides
+# buffered output ordering.
+GRADLE_OUT="${GRADLE_CI_OUT:-/tmp/gradle_ci_output.txt}"
+"$JAVACMD" "$@" > "$GRADLE_OUT" 2>&1
+GRADLE_STATUS=$?
+cat "$GRADLE_OUT"
+if [ "$GRADLE_STATUS" -ne 0 ]; then
+    grep -E '^e: |error: |What went wrong|Could not (resolve|find)|Unresolved reference|Execution failed for task|Caused by:| FAILED$' "$GRADLE_OUT" 2>/dev/null \
+      | head -10 \
+      | while IFS= read -r errline; do
+          printf '::error::%s\n' "$errline"
+        done
+fi
+exit "$GRADLE_STATUS"

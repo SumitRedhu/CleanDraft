@@ -20,3 +20,7 @@ debug.keystore
 *.keystore
 dist/
 .android-preview/
+
+# AI Studio workspace artifacts — never part of the Android build
+metadata.json
+.env.example
