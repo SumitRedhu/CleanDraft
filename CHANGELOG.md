@@ -2,12 +2,20 @@
 
 All notable changes to CleanDraft are documented in this file.
 
+## [v1.1.1]
+
+### Changed
+- Maintenance release with no user-facing changes; safe in-place update over v1.1.0.
+- Updated Kotlin coroutines to 1.11.0 across core, Android, and test artifacts.
+- Updated KSP to 2.3.16 and AndroidX core-ktx to 1.20.0.
+- Updated CI dependencies: actions/checkout 7, actions/setup-java 6, actions/upload-artifact 7, gradle/actions 6, and actions/cache 6.
+
 ## [v1.1.0]
 
 ### Added
 - **Redaction Verification Report:** After applying blackout redactions, CleanDraft re-inspects the saved output PDF to prove zero recoverable text fragments remain on redacted pages and warns if additional PII patterns remain on untouched pages.
 - **Paranoid Raster Export Mode:** Optional share-safe export setting in Privacy Shield that flattens every page into static bitmap pages on save/share to eliminate JavaScript, hidden layers, tracking links, and form fields.
-- **Expanded On-Device PII Detection:** Added automatic recognition for Indian PAN, GSTIN, IFSC, ISO 13616 Mod-97 checksummed IBAN numbers, and TD3 Passport MRZ lines alongside Verhoeff-validated Aadhaar, email, SSN, payment cards, and phone numbers. Whole-document **All Pages PII** sweep added to the Redact screen.
+- **Expanded On-Device PII Detection:** Added automatic recognition for Indian PAN, GSTIN, IFSC, ISO 13616 Mod-97 checksummed IBAN numbers, and TD3 Passport MRZ lines alongside Verhief-validated Aadhaar, email, SSN, payment cards, and phone numbers. Whole-document **All Pages PII** sweep added to the Redact screen.
 - **CI Lint & Dependabot:** Added Android Lint gate to CI and weekly Gradle / GitHub Actions dependency monitoring.
 
 ### Changed & Hardened
