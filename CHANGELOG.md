@@ -15,7 +15,7 @@ All notable changes to CleanDraft are documented in this file.
 ### Added
 - **Redaction Verification Report:** After applying blackout redactions, CleanDraft re-inspects the saved output PDF to prove zero recoverable text fragments remain on redacted pages and warns if additional PII patterns remain on untouched pages.
 - **Paranoid Raster Export Mode:** Optional share-safe export setting in Privacy Shield that flattens every page into static bitmap pages on save/share to eliminate JavaScript, hidden layers, tracking links, and form fields.
-- **Expanded On-Device PII Detection:** Added automatic recognition for Indian PAN, GSTIN, IFSC, ISO 13616 Mod-97 checksummed IBAN numbers, and TD3 Passport MRZ lines alongside Verhief-validated Aadhaar, email, SSN, payment cards, and phone numbers. Whole-document **All Pages PII** sweep added to the Redact screen.
+- **Expanded On-Device PII Detection:** Added automatic recognition for Indian PAN, GSTIN, IFSC, ISO 13616 Mod-97 checksummed IBAN numbers, and TD3 Passport MRZ lines alongside Verhoeff-validated Aadhaar, email, SSN, payment cards, and phone numbers. Whole-document **All Pages PII** sweep added to the Redact screen.
 - **CI Lint & Dependabot:** Added Android Lint gate to CI and weekly Gradle / GitHub Actions dependency monitoring.
 
 ### Changed & Hardened
