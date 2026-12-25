@@ -8,11 +8,6 @@ All notable changes to CleanDraft are documented in this file.
 - **Emergency Panic Wipe:** Added a Panic Wipe card and `WIPE`-phrase confirmation dialog in Privacy Shield that clears session passwords, active editors, and caches; overwrites and deletes all workspace PDFs, legacy vault files, and temp caches; clears Room tables, truncates SQLite WAL, and runs `VACUUM`; deletes the Android Keystore transcript key; and clears the foreground clipboard best-effort while documenting Android 10+ OS clipboard scope.
 - **Fastlane Store Metadata:** Added `fastlane/metadata/android/en-US/` title, short/full descriptions, and release changelogs for IzzyOnDroid, Obtainium, and Play Store listings.
 
-### Changed
-- Updated Paranoid Raster Export copy and Privacy Policy (`PRIVACY.md`) to reflect encrypted export preservation and Panic Wipe behavior.
-
-## [v1.1.2]
-
 ### Security & Fixes
 - Fixed Paranoid Raster Export and Privacy Scrubbing silently falling back to uncleaned exports on password-protected PDFs. Unlocked encrypted PDFs now run rasterization/scrubbing using the session passphrase and re-apply AES-256 protection on both Save and Share outputs; locked PDFs fail closed and prompt to unlock first.
 - Updated remaining Compose undo icons in Markup/Redact and Saved Signatures screens to `Icons.AutoMirrored.Rounded.Undo` for proper RTL support.
@@ -21,6 +16,9 @@ All notable changes to CleanDraft are documented in this file.
 - Hoisted `ROBOLECTRIC_SDK` into workflow env and keyed Robolectric SDK jar caching on `${ROBOLECTRIC_SDK}` + `.github/scripts/prefetch-robolectric-sdk.sh` so dependency bumps no longer trigger redundant ~200 MB SDK re-downloads.
 - Added PR release-shrink verification (`:app:minifyReleaseWithR8`) to CI with a temporary keystore.
 - Added per-artifact SHA-256 sidecar files (`.apk.sha256` and `.aab.sha256`) to GitHub Release assets.
+
+### Changed
+- Updated Paranoid Raster Export copy and Privacy Policy (`PRIVACY.md`) to reflect encrypted export preservation and Panic Wipe behavior.
 
 ## [v1.1.1]
 
