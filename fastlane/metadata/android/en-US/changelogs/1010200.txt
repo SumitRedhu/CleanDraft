@@ -1,3 +1,0 @@
-- Fixed Paranoid Raster Export and Privacy Scrubbing so unlocked encrypted PDFs flatten/scrub and re-apply AES-256 on Save and Share, while locked PDFs refuse cleanly until unlocked.
-- Updated remaining undo icons for RTL AutoMirrored support.
-- Added PR R8 shrink verification and per-artifact SHA-256 checksum sidecars.
