@@ -1,0 +1,17 @@
+CleanDraft is a zero-network, offline-first PDF studio for Android. Every document operation executes strictly on your device with INTERNET and ACCESS_NETWORK_STATE permissions removed from the manifest.
+
+Zero-Snooping Architecture
+- Zero network permissions enforced by automated manifest tests.
+- Android Keystore AES-256-GCM encryption for stored OCR transcripts with fail-closed behavior and allowBackup disabled.
+- 256-bit AES PDF password protection preserved across editing, splitting, signing, redaction, stamping, compression, scrubbing, and rasterized exports.
+- Paranoid Raster Export mode flattens unlocked PDFs into static bitmap pages on save or share while retaining AES-256 protection.
+- Emergency Panic Wipe overwrites and deletes workspace PDFs, signatures, temp caches, and Keystore keys, truncates SQLite WAL, and compacts free database pages.
+- Biometric / device PIN app lock and FLAG_SECURE screenshot blocking.
+
+Complete PDF Toolkit
+- Merge & Split: combine PDFs, reorder, rotate, extract, or split into chunks.
+- Sign & Audit Stamp: draw vector signatures and optionally stamp SHA-256 audit metadata.
+- Blackout Redaction & Verification: burn blackout redactions to flat images and verify zero recoverable text remains underneath, with on-device PII sweeps (Email, Phone, SSN, Card, Aadhaar, PAN, GSTIN, IFSC, IBAN, Passport MRZ).
+- Metadata Scrubber & Forms: strip identifying properties, XMP blocks, JavaScript, OpenActions, and links, or fill interactive AcroForms.
+- Compression & Camera Scanner: per-image compression preserving vector text, EXIF-free photo import via the Android Photo Picker, and Markdown-to-PDF export.
+- On-Device OCR: turn scanned pages into searchable PDFs locally with bundled text recognition while preserving existing vector text pages.

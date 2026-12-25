@@ -84,6 +84,21 @@ object ClipboardPrivacyHelper {
         ownedClipText = null
     }
 
+    /**
+     * Best-effort clipboard wipe invoked while CleanDraft is in the foreground
+     * during a user-initiated Panic Wipe. Android 10+ allows primary-clip writes
+     * only from the focused foreground app.
+     */
+    fun clearClipboardOnPanicWipe(context: Context) {
+        cancelScheduledAutoClear()
+        runCatching {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clearPrimaryClipCompat(cm)
+        }
+        ownedClipLabel = null
+        ownedClipText = null
+    }
+
     private fun scheduleAutoClear(cm: ClipboardManager) {
         cancelScheduledAutoClear()
         val runnable = Runnable {

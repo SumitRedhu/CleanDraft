@@ -51,6 +51,7 @@ data class CleanDraftUiState(
     val mergeQueueIds: List<Long> = emptyList(),
     val selectedDocumentIds: Set<Long> = emptySet(),
     val unlockedPasswords: Map<Long, String> = emptyMap(),
+    val pendingExportDocId: Long? = null,
     val pendingExportFilePath: String? = null,
     val pendingExportIsEncrypted: Boolean = false,
     val pendingExportDeleteDocId: Long? = null,

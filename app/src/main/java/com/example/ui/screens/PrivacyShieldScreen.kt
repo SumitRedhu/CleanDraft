@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.GppGood
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -72,6 +74,9 @@ fun PrivacyShieldScreen(
     var expectedHashInput by rememberSaveable { mutableStateOf("") }
     var showExportManifestDialog by rememberSaveable { mutableStateOf(false) }
     var includeOcrInJsonExport by rememberSaveable { mutableStateOf(false) }
+    var showPanicWipeDialog by rememberSaveable { mutableStateOf(false) }
+    var wipeConfirmInput by rememberSaveable { mutableStateOf("") }
+    var clearClipboardOnWipe by rememberSaveable { mutableStateOf(true) }
     val networkPermissions = remember(context) {
         runCatching {
             @Suppress("DEPRECATION")
@@ -225,7 +230,7 @@ fun PrivacyShieldScreen(
                             Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                                 Text("Paranoid Rasterize Export", style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    "Share-safe mode (Default OFF): Flattens every page of unencrypted PDFs into static bitmap images on save/share, destroying hidden layers, JS, links, metadata & selectable text.",
+                                    "Share-safe mode (Default OFF): Flattens every page of unlocked PDFs into static bitmap images on save/share (preserving AES-256 encryption on protected PDFs), destroying hidden layers, JS, links, metadata & selectable text.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -360,6 +365,68 @@ fun PrivacyShieldScreen(
                                 Spacer(Modifier.width(6.dp))
                                 Text("Purge Cache")
                             }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.24f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f), MaterialTheme.shapes.large)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.DeleteForever,
+                                contentDescription = "Emergency Panic Wipe",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Text(
+                                text = "Emergency Panic Wipe",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        Text(
+                            "Permanently overwrites and deletes all workspace PDFs, saved signatures, encrypted OCR transcripts, temp/preview caches, and Keystore transcript keys, then truncates WAL & compacts SQLite.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            "Note: Security lock toggles stay active. Foreground clipboard overwrite runs best-effort (Android 10+ prevents background apps from clearing clipboard items owned by other apps).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Button(
+                            onClick = {
+                                wipeConfirmInput = ""
+                                clearClipboardOnWipe = true
+                                showPanicWipeDialog = true
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("panic_wipe_trigger_button")
+                        ) {
+                            Icon(Icons.Outlined.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Panic Wipe Workspace")
                         }
                     }
                 }
@@ -545,6 +612,89 @@ fun PrivacyShieldScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showExportManifestDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showPanicWipeDialog) {
+        val wipePhraseMatches = wipeConfirmInput.trim().equals("WIPE", ignoreCase = true)
+        AlertDialog(
+            onDismissRequest = {
+                showPanicWipeDialog = false
+                wipeConfirmInput = ""
+            },
+            icon = {
+                Icon(
+                    imageVector = Icons.Outlined.DeleteForever,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text("Confirm Panic Wipe") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "This permanently destroys all ${uiState.documents.size} workspace PDFs, ${uiState.signatures.size} saved signatures, OCR transcripts, temp caches, and Keystore keys. Files exported outside CleanDraft are not affected.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text("Clear Foreground Clipboard", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Overwrites active clipboard best-effort while CleanDraft is focused.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = clearClipboardOnWipe,
+                            onCheckedChange = { clearClipboardOnWipe = it },
+                            modifier = Modifier.testTag("toggle_panic_wipe_clipboard")
+                        )
+                    }
+                    OutlinedTextField(
+                        value = wipeConfirmInput,
+                        onValueChange = { wipeConfirmInput = it },
+                        label = { Text("Type WIPE to confirm") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("panic_wipe_confirm_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val clearClip = clearClipboardOnWipe
+                        showPanicWipeDialog = false
+                        wipeConfirmInput = ""
+                        viewModel.panicWipeWorkspace(clearForegroundClipboard = clearClip)
+                    },
+                    enabled = wipePhraseMatches,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("confirm_panic_wipe_button")
+                ) {
+                    Text("Wipe Everything")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showPanicWipeDialog = false
+                        wipeConfirmInput = ""
+                    }
+                ) {
                     Text("Cancel")
                 }
             }

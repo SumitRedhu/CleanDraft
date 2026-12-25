@@ -11,6 +11,9 @@ on:
         required: true
         type: string
 
+env:
+  ROBOLECTRIC_SDK: 16-robolectric-13921718-i7
+
 permissions:
   contents: write
 
@@ -95,12 +98,12 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.m2/repository/org/robolectric/android-all-instrumented
-          key: robolectric-sdk-16-robolectric-13921718-i7-${{ hashFiles('gradle/libs.versions.toml') }}
+          key: robolectric-sdk-${{ env.ROBOLECTRIC_SDK }}-${{ hashFiles('.github/scripts/prefetch-robolectric-sdk.sh') }}
           restore-keys: |
-            robolectric-sdk-16-robolectric-13921718-i7-
+            robolectric-sdk-${{ env.ROBOLECTRIC_SDK }}-
 
       - name: Prefetch Robolectric SDK 36
-        run: bash .github/scripts/prefetch-robolectric-sdk.sh 16-robolectric-13921718-i7
+        run: bash .github/scripts/prefetch-robolectric-sdk.sh "$ROBOLECTRIC_SDK"
 
       - name: Unit tests
         run: ./gradlew :app:testDebugUnitTest
@@ -114,8 +117,14 @@ jobs:
           ./gradlew :app:assembleRelease :app:bundleRelease \
             -PappVersionCode="${{ steps.meta.outputs.version_code }}" \
             -PappVersionName="${{ steps.meta.outputs.version_name }}"
-          cp app/build/outputs/apk/release/app-release.apk "dist/CleanDraft-${{ steps.meta.outputs.version_name }}.apk"
-          cp app/build/outputs/bundle/release/app-release.aab "dist/CleanDraft-${{ steps.meta.outputs.version_name }}.aab"
+          VERSION="${{ steps.meta.outputs.version_name }}"
+          cp app/build/outputs/apk/release/app-release.apk "dist/CleanDraft-${VERSION}.apk"
+          cp app/build/outputs/bundle/release/app-release.aab "dist/CleanDraft-${VERSION}.aab"
+          (
+            cd dist
+            sha256sum "CleanDraft-${VERSION}.apk" > "CleanDraft-${VERSION}.apk.sha256"
+            sha256sum "CleanDraft-${VERSION}.aab" > "CleanDraft-${VERSION}.aab.sha256"
+          )
           rm -f "$KEYSTORE_PATH"
 
       - name: Verify APK signature

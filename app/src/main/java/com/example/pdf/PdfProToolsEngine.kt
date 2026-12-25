@@ -509,7 +509,7 @@ class PdfProToolsEngine(private val context: Context) {
         password: String? = null
     ): File = withContext(Dispatchers.IO) {
         ensureInit()
-        val tmp = File(cacheTempDir, "paranoid_export_${System.nanoTime()}.pdf")
+        val tmp = File(cacheTempDir, "paranoid_export_${WorkspacePathGuard.nextUniqueSuffix()}.pdf")
         var tempDecrypted: File? = null
         try {
             val renderTarget = createDecryptedTempPdf(inputFile, password, cacheTempDir, prefix = "raster_")
@@ -518,48 +518,70 @@ class PdfProToolsEngine(private val context: Context) {
 
             ParcelFileDescriptor.open(renderTarget, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { renderer ->
-                    if (renderer.pageCount <= 0) {
-                        throw IllegalStateException("PDF has 0 pages.")
-                    }
-                    PDDocument().use { outDoc ->
-                        for (idx in 0 until renderer.pageCount) {
-                            renderer.openPage(idx).use { rPage ->
-                                val bmpSize = PdfBitmapSizer.calculatePageRenderSize(
-                                    pageWidth = rPage.width,
-                                    pageHeight = rPage.height,
-                                    targetWidthPx = 1650
-                                )
-                                val bmp = Bitmap.createBitmap(
-                                    bmpSize.width,
-                                    bmpSize.height,
-                                    Bitmap.Config.ARGB_8888
-                                )
-                                try {
-                                    bmp.eraseColor(Color.WHITE)
-                                    rPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                    val pageRect = PDRectangle(rPage.width.toFloat(), rPage.height.toFloat())
-                                    val page = PDPage(pageRect)
-                                    outDoc.addPage(page)
-                                    val pdImg = JPEGFactory.createFromImage(outDoc, bmp, 0.90f)
-                                    PDPageContentStream(outDoc, page).use { cs ->
-                                        cs.drawImage(pdImg, 0f, 0f, pageRect.width, pageRect.height)
-                                    }
-                                } finally {
-                                    bmp.recycle()
-                                }
+                    writeRasterizedPagesPdf(
+                        destFile = tmp,
+                        pageCount = renderer.pageCount,
+                        password = password
+                    ) { idx ->
+                        renderer.openPage(idx).use { rPage ->
+                            val bmpSize = PdfBitmapSizer.calculatePageRenderSize(
+                                pageWidth = rPage.width,
+                                pageHeight = rPage.height,
+                                targetWidthPx = 1650
+                            )
+                            val bmp = Bitmap.createBitmap(
+                                bmpSize.width,
+                                bmpSize.height,
+                                Bitmap.Config.ARGB_8888
+                            )
+                            try {
+                                bmp.eraseColor(Color.WHITE)
+                                rPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                val pageRect = PDRectangle(rPage.width.toFloat(), rPage.height.toFloat())
+                                pageRect to bmp
+                            } catch (t: Throwable) {
+                                bmp.recycle()
+                                throw t
                             }
                         }
-                        outDoc.reapplyPasswordProtection(password)
-                        outDoc.save(tmp)
                     }
                 }
             }
             tmp
         } catch (t: Throwable) {
-            runCatching { tmp.delete() }
+            SecureFileWiper.secureDelete(tmp)
             throw t
         } finally {
             SecureFileWiper.secureDelete(tempDecrypted)
+        }
+    }
+
+    internal fun writeRasterizedPagesPdf(
+        destFile: File,
+        pageCount: Int,
+        password: String?,
+        renderPage: (index: Int) -> Pair<PDRectangle, Bitmap>
+    ) {
+        ensureInit()
+        if (pageCount <= 0) {
+            throw IllegalStateException("PDF has 0 pages.")
+        }
+        PDDocument().use { outDoc ->
+            for (idx in 0 until pageCount) {
+                val (pageRect, bmp) = renderPage(idx)
+                try {
+                    val page = PDPage(pageRect)
+                    outDoc.addPage(page)
+                    val pdImg = JPEGFactory.createFromImage(outDoc, bmp, 0.90f)
+                    PDPageContentStream(outDoc, page).use { cs ->
+                        cs.drawImage(pdImg, 0f, 0f, pageRect.width, pageRect.height)
+                    }
+                } finally {
+                    bmp.recycle()
+                }
+            }
+            outDoc.reapplyPasswordProtection(password)
+            outDoc.save(destFile)
         }
     }
 

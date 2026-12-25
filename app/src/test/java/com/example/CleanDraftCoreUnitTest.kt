@@ -19,6 +19,9 @@ import com.example.pdf.VisualPdfTransform
 import com.example.pdf.mergeSinglePageOcrTranscript
 import com.example.pdf.parseOcrPagesTranscript
 import com.example.pdf.searchPageTexts
+import com.example.data.local.PrivacySettings
+import com.example.pdf.Sha256FileCheck
+import com.example.ui.ActiveEditorScreen
 import com.example.ui.CleanDraftUiState
 import com.example.ui.CleanDraftViewModel
 import com.example.ui.DocumentFilter
@@ -528,5 +531,121 @@ class CleanDraftCoreUnitTest {
         assertTrue(optInJson.contains("\"ocrTranscriptsIncluded\": true"))
         assertTrue(optInJson.contains("Account 99887766 Balance \$4,200"))
         assertFalse(optInJson.contains("Beneficiary details"))
+    }
+
+    @Test
+    fun `export plan enforces paranoid raster and scrubbing on unlocked encrypted pdfs and blocks locked ones`() {
+        val blockedParanoid = CleanDraftViewModel.resolvePdfExportPlan(
+            isEncrypted = true,
+            sessionPassword = null,
+            stripMetadata = false,
+            stripActive = false,
+            paranoidRaster = true,
+            actionVerb = "sharing"
+        )
+        assertEquals(CleanDraftViewModel.PdfExportAction.BLOCK_LOCKED, blockedParanoid.action)
+        assertTrue(blockedParanoid.blockReason.orEmpty().contains("Unlock"))
+        assertTrue(blockedParanoid.blockReason.orEmpty().contains("Paranoid Rasterize"))
+
+        val blockedRelock = CleanDraftViewModel.resolvePdfExportPlan(
+            isEncrypted = true,
+            sessionPassword = "",
+            stripMetadata = true,
+            stripActive = false,
+            paranoidRaster = false,
+            relockedMidFlow = true
+        )
+        assertEquals(CleanDraftViewModel.PdfExportAction.BLOCK_LOCKED, blockedRelock.action)
+        assertTrue(blockedRelock.blockReason.orEmpty().contains("locked before export completed"))
+
+        val rawLockedPass = CleanDraftViewModel.resolvePdfExportPlan(
+            isEncrypted = true,
+            sessionPassword = null,
+            stripMetadata = false,
+            stripActive = false,
+            paranoidRaster = false
+        )
+        assertEquals(CleanDraftViewModel.PdfExportAction.RAW_PASSTHROUGH, rawLockedPass.action)
+        assertEquals(null, rawLockedPass.password)
+
+        val unlockedParanoid = CleanDraftViewModel.resolvePdfExportPlan(
+            isEncrypted = true,
+            sessionPassword = "vault-password",
+            stripMetadata = true,
+            stripActive = true,
+            paranoidRaster = true
+        )
+        assertEquals(CleanDraftViewModel.PdfExportAction.PARANOID_RASTER, unlockedParanoid.action)
+        assertEquals("vault-password", unlockedParanoid.password)
+
+        val unlockedScrub = CleanDraftViewModel.resolvePdfExportPlan(
+            isEncrypted = true,
+            sessionPassword = "vault-password",
+            stripMetadata = true,
+            stripActive = false,
+            paranoidRaster = false
+        )
+        assertEquals(CleanDraftViewModel.PdfExportAction.SCRUBBED, unlockedScrub.action)
+        assertEquals("vault-password", unlockedScrub.password)
+
+        val plainParanoid = CleanDraftViewModel.resolvePdfExportPlan(
+            isEncrypted = false,
+            sessionPassword = "ignored",
+            stripMetadata = false,
+            stripActive = false,
+            paranoidRaster = true
+        )
+        assertEquals(CleanDraftViewModel.PdfExportAction.PARANOID_RASTER, plainParanoid.action)
+        assertEquals(null, plainParanoid.password)
+    }
+
+    @Test
+    fun `panic wipe state reset clears sensitive session state while keeping security toggles`() {
+        val dirtyState = CleanDraftUiState(
+            activeEditor = ActiveEditorScreen.Viewer(documentId = 9L),
+            privacySettings = PrivacySettings(biometricLockEnabled = true, flagSecureEnabled = true),
+            searchQuery = "passport",
+            documentFilter = DocumentFilter.LOCKED,
+            errorMessage = "old error",
+            standaloneOcrText = "PAN ABCPE1234F",
+            mergeQueueIds = listOf(1L, 2L),
+            selectedDocumentIds = setOf(1L),
+            unlockedPasswords = mapOf(9L to "pass123"),
+            pendingExportDocId = 9L,
+            pendingExportFilePath = "/tmp/doc.pdf",
+            pendingExportIsEncrypted = true,
+            pendingExportDeleteDocId = 9L,
+            pendingExportText = "secret",
+            pendingBinaryExportFilePath = "/tmp/page.png",
+            showMarkdownDialog = true,
+            markdownDraftTitle = "Draft",
+            markdownDraftContent = "Secret body",
+            pendingScanImageUris = listOf("content://scan/1"),
+            sha256FileCheck = Sha256FileCheck("a.pdf", 120L, "deadbeef")
+        )
+
+        val wiped = CleanDraftViewModel.clearTransientStateOnPanicWipe(dirtyState)
+
+        assertEquals(null, wiped.activeEditor)
+        assertEquals("", wiped.searchQuery)
+        assertEquals(DocumentFilter.ALL, wiped.documentFilter)
+        assertEquals(null, wiped.errorMessage)
+        assertEquals(null, wiped.standaloneOcrText)
+        assertTrue(wiped.mergeQueueIds.isEmpty())
+        assertTrue(wiped.selectedDocumentIds.isEmpty())
+        assertTrue(wiped.unlockedPasswords.isEmpty())
+        assertEquals(null, wiped.pendingExportDocId)
+        assertEquals(null, wiped.pendingExportFilePath)
+        assertFalse(wiped.pendingExportIsEncrypted)
+        assertEquals(null, wiped.pendingExportDeleteDocId)
+        assertEquals(null, wiped.pendingExportText)
+        assertEquals(null, wiped.pendingBinaryExportFilePath)
+        assertFalse(wiped.showMarkdownDialog)
+        assertEquals("", wiped.markdownDraftTitle)
+        assertEquals("", wiped.markdownDraftContent)
+        assertTrue(wiped.pendingScanImageUris.isEmpty())
+        assertEquals(null, wiped.sha256FileCheck)
+        assertTrue(wiped.privacySettings.biometricLockEnabled)
+        assertTrue(wiped.privacySettings.flagSecureEnabled)
     }
 }

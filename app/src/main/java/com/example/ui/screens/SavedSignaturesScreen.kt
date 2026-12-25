@@ -20,10 +20,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Clear
-import androidx.compose.material.icons.rounded.Undo
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -185,7 +185,7 @@ fun SavedSignaturesScreen(
                                     onClick = { if (strokes.isNotEmpty()) strokes = strokes.dropLast(1) },
                                     enabled = strokes.isNotEmpty()
                                 ) {
-                                    Icon(Icons.Rounded.Undo, contentDescription = "Undo stroke", modifier = Modifier.size(16.dp))
+                                    Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Undo stroke", modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("Undo")
                                 }

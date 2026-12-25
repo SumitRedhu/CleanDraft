@@ -1,0 +1,1 @@
+Zero-network offline PDF studio: sign, merge, split, redact & OCR locally.

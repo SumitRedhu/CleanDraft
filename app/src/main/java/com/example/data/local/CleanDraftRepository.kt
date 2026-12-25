@@ -50,6 +50,24 @@ class CleanDraftRepository(
 
     suspend fun deleteSignature(id: Long) = signatureDao.deleteSignatureById(id)
 
+    suspend fun wipeAllWorkspaceFilesAndRecords(onPurgeDatabase: suspend () -> Unit) {
+        withContext(Dispatchers.IO) {
+            val docs = runCatching { documentDao.getAllDocumentsOnce() }.getOrDefault(emptyList())
+            docs.forEach { doc ->
+                val file = File(doc.filePath)
+                val canDelete = filesDir == null || WorkspacePathGuard.isAllowedDocumentFile(file, filesDir)
+                if (canDelete && file.exists()) {
+                    SecureFileWiper.secureDelete(file)
+                }
+            }
+            filesDir?.let { root ->
+                SecureFileWiper.wipeDirectoryContents(File(root, "workspace"))
+                SecureFileWiper.wipeDirectoryContents(File(root, "vault"))
+            }
+        }
+        onPurgeDatabase()
+    }
+
     private fun encryptEntity(document: DocumentEntity): DocumentEntity {
         val cipher = transcriptCipher ?: return document
         if (document.extractedText.isEmpty()) return document

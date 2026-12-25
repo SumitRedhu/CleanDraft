@@ -24,6 +24,7 @@ import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
@@ -303,5 +304,41 @@ class FlowEncryptionPreservationTest {
         }
         assertTrue("plain input must stay plain", !result.isEncrypted)
         assertTrue(result.status != "LOCKED")
+    }
+
+    @Test
+    fun `writeRasterizedPagesPdf protects flattened image pages with AES-256 and zero recoverable text`() {
+        val out = File(tempDir, "paranoid_raster_locked.pdf")
+        proToolsEngine.writeRasterizedPagesPdf(
+            destFile = out,
+            pageCount = 2,
+            password = PW
+        ) { _ ->
+            val bmp = Bitmap.createBitmap(120, 90, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(Color.WHITE)
+            }
+            PDRectangle(120f, 90f) to bmp
+        }
+
+        assertStillEncrypted(out, expectedPages = 2)
+        PDDocument.load(out, PW).use { doc ->
+            val extracted = PDFTextStripper().getText(doc).trim()
+            assertTrue("rasterized pages must contain zero extractable text", extracted.isEmpty())
+            assertTrue(doc.documentInformation.author.isNullOrBlank())
+            assertTrue(doc.documentInformation.title.isNullOrBlank())
+            assertEquals(null, doc.documentCatalog.metadata)
+        }
+    }
+
+    @Test
+    fun `createScrubbedExportTempCopy keeps AES-256 password on unlocked encrypted pdf`() = runBlocking {
+        val input = textPdf(pages = 1)
+        val tempCopy = proToolsEngine.createScrubbedExportTempCopy(
+            inputFile = input,
+            stripMetadata = true,
+            stripScriptsAndLinks = true,
+            password = PW
+        )
+        assertStillEncrypted(tempCopy, expectedPages = 1)
     }
 }

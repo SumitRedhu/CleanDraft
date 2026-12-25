@@ -1,0 +1,5 @@
+- Added post-redaction verification report proving zero recoverable text remains on redacted pages.
+- Added Paranoid Raster Export mode to flatten PDF pages to static images on export/share.
+- Expanded on-device PII sweep (PAN, GSTIN, IFSC, IBAN, Passport MRZ, Verhoeff Aadhaar).
+- Upgraded PDF protection to AES-256 and encrypted Room OCR transcripts via Android Keystore.
+- Enabled R8 minification & resource shrinking.

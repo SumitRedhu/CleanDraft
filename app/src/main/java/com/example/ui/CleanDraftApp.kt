@@ -351,15 +351,17 @@ fun CleanDraftApp(
                         viewModel = viewModel,
                         onBack = { viewModel.closeEditor() },
                         onExportPdf = { doc ->
-                            viewModel.preparePdfExport(doc)
-                            launchSystemPicker {
-                                createPdfLauncher.launch("${doc.title}.pdf")
+                            if (viewModel.preparePdfExport(doc)) {
+                                launchSystemPicker {
+                                    createPdfLauncher.launch("${doc.title}.pdf")
+                                }
                             }
                         },
                         onExportAndRemovePdf = { doc ->
-                            viewModel.preparePdfExportAndRemove(doc)
-                            launchSystemPicker {
-                                createPdfLauncher.launch("${doc.title}.pdf")
+                            if (viewModel.preparePdfExportAndRemove(doc)) {
+                                launchSystemPicker {
+                                    createPdfLauncher.launch("${doc.title}.pdf")
+                                }
                             }
                         },
                         onSharePdf = { doc ->

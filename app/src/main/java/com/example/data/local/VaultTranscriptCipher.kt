@@ -129,5 +129,18 @@ class VaultTranscriptCipher(
                 }
             }
         }
+
+        internal fun destroyAndroidKeyStoreKey() {
+            synchronized(this) {
+                cachedKey = null
+                runCatching {
+                    val ks = KeyStore.getInstance(ANDROID_KEYSTORE)
+                    ks.load(null)
+                    if (ks.containsAlias(KEY_ALIAS)) {
+                        ks.deleteEntry(KEY_ALIAS)
+                    }
+                }
+            }
+        }
     }
 }

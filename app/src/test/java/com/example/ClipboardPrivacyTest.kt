@@ -110,4 +110,13 @@ class ClipboardPrivacyTest {
             clipboard.primaryClip!!.getItemAt(0).text.toString()
         )
     }
+
+    @Test
+    fun `panic wipe clears foreground clipboard even if set elsewhere`() {
+        clipboard.setPrimaryClip(ClipData.newPlainText("label", "sensitive copied note"))
+
+        ClipboardPrivacyHelper.clearClipboardOnPanicWipe(context)
+
+        assertTrue("panic wipe must clear active foreground clipboard", clipIsCleared())
+    }
 }

@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronLeft
@@ -36,7 +37,6 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.FindInPage
 import androidx.compose.material.icons.rounded.HideSource
 import androidx.compose.material.icons.rounded.Highlight
-import androidx.compose.material.icons.rounded.Undo
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -361,7 +361,7 @@ fun MarkupRedactScreen(
                     },
                     enabled = currentPageBoxes.isNotEmpty()
                 ) {
-                    Icon(Icons.Rounded.Undo, contentDescription = "Undo last markup on page")
+                    Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Undo last markup on page")
                 }
 
                 IconButton(

@@ -1,0 +1,2 @@
+- Fixed Robolectric SDK 36 artifact prefetching and caching in CI/release builds.
+- Preserved inherited PDF page resources when copying/reordering pages and preserved password protection across document workflows.

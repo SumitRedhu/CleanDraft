@@ -1,0 +1,2 @@
+- Added Emergency Panic Wipe in Privacy Shield with explicit WIPE confirmation, secure file deletion, SQLite WAL truncation + VACUUM, Keystore transcript key deletion, and foreground clipboard wipe.
+- Added Fastlane store metadata and changelogs for IzzyOnDroid / Play / Obtainium.

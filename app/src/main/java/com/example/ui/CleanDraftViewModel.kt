@@ -256,10 +256,42 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
             localState.update {
                 it.copy(
                     statusBannerMessage = if (enabled) {
-                        "Paranoid raster export enabled — unencrypted PDFs will flatten to static page images on export/share."
+                        "Paranoid raster export enabled — unlocked PDFs will flatten to static page images on export/share (preserving AES-256 encryption)."
                     } else {
                         "Paranoid raster export disabled."
                     }
+                )
+            }
+        }
+    }
+
+    fun panicWipeWorkspace(clearForegroundClipboard: Boolean = true) {
+        // Phase 1 (immediate, main thread): clear in-memory session passwords,
+        // active editor state, caches, and pending exports before wiping disk/DB.
+        localState.update(::clearTransientStateOnPanicWipe)
+        purgeSensitiveSessionCaches()
+        if (clearForegroundClipboard) {
+            ClipboardPrivacyHelper.clearClipboardOnPanicWipe(getApplication())
+        }
+
+        launchBusy(
+            busyMessage = "Wiping workspace files, caches, and SQLite pages...",
+            defaultErrorMessage = "Panic wipe encountered an error."
+        ) {
+            withContext(Dispatchers.IO) {
+                val app = getApplication<Application>()
+                repository.wipeAllWorkspaceFilesAndRecords {
+                    database.purgeAndCompactAllTables()
+                }
+                val cache = app.cacheDir
+                SecureFileWiper.wipeDirectoryContents(File(cache, "pdf_tmp"))
+                SecureFileWiper.wipeDirectoryContents(File(cache, "exports"))
+                SecureFileWiper.wipeDirectoryContents(File(cache, "cam_scans"))
+                VaultTranscriptCipher.destroyAndroidKeyStoreKey()
+            }
+            BusyOutcome {
+                clearTransientStateOnPanicWipe(it).copy(
+                    statusBannerMessage = "Panic wipe complete: all workspace PDFs, signatures, caches, and SQLite pages wiped."
                 )
             }
         }
@@ -1384,24 +1416,35 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun preparePdfExport(document: DocumentEntity) {
-        localState.update {
-            it.copy(
-                pendingExportFilePath = document.filePath,
-                pendingExportIsEncrypted = document.isEncrypted,
-                pendingExportDeleteDocId = null
-            )
-        }
-    }
+    fun preparePdfExport(document: DocumentEntity): Boolean =
+        preparePdfExportInternal(document = document, deleteAfterExport = false)
 
-    fun preparePdfExportAndRemove(document: DocumentEntity) {
+    fun preparePdfExportAndRemove(document: DocumentEntity): Boolean =
+        preparePdfExportInternal(document = document, deleteAfterExport = true)
+
+    private fun preparePdfExportInternal(document: DocumentEntity, deleteAfterExport: Boolean): Boolean {
+        val settings = uiState.value.privacySettings
+        val plan = resolvePdfExportPlan(
+            isEncrypted = document.isEncrypted,
+            sessionPassword = localState.value.unlockedPasswords[document.id],
+            stripMetadata = settings.stripMetadataOnExportDefault,
+            stripActive = settings.stripActiveContentOnExportDefault,
+            paranoidRaster = settings.paranoidRasterExportDefault,
+            actionVerb = "exporting"
+        )
+        if (plan.action == PdfExportAction.BLOCK_LOCKED) {
+            localState.update { it.copy(errorMessage = plan.blockReason) }
+            return false
+        }
         localState.update {
             it.copy(
+                pendingExportDocId = document.id,
                 pendingExportFilePath = document.filePath,
                 pendingExportIsEncrypted = document.isEncrypted,
-                pendingExportDeleteDocId = document.id
+                pendingExportDeleteDocId = if (deleteAfterExport) document.id else null
             )
         }
+        return true
     }
 
     fun prepareTextExport(text: String) {
@@ -1409,15 +1452,18 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun completePdfExport(destUri: Uri?) {
+        val docId = localState.value.pendingExportDocId
         val path = localState.value.pendingExportFilePath
         val isEnc = localState.value.pendingExportIsEncrypted
         val deleteDocId = localState.value.pendingExportDeleteDocId
-        val stripMetadata = uiState.value.privacySettings.stripMetadataOnExportDefault
-        val stripActive = uiState.value.privacySettings.stripActiveContentOnExportDefault
-        val paranoidRaster = uiState.value.privacySettings.paranoidRasterExportDefault
-        val shouldSanitizeExport = (stripMetadata || stripActive || paranoidRaster) && !isEnc
+        val sessionPassword = docId?.let { localState.value.unlockedPasswords[it] }
+        val settings = uiState.value.privacySettings
+        val stripMetadata = settings.stripMetadataOnExportDefault
+        val stripActive = settings.stripActiveContentOnExportDefault
+        val paranoidRaster = settings.paranoidRasterExportDefault
         localState.update {
             it.copy(
+                pendingExportDocId = null,
                 pendingExportFilePath = null,
                 pendingExportIsEncrypted = false,
                 pendingExportDeleteDocId = null
@@ -1425,18 +1471,36 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         }
         if (destUri == null || path == null) return
 
+        val plan = resolvePdfExportPlan(
+            isEncrypted = isEnc,
+            sessionPassword = sessionPassword,
+            stripMetadata = stripMetadata,
+            stripActive = stripActive,
+            paranoidRaster = paranoidRaster,
+            actionVerb = "exporting",
+            relockedMidFlow = true
+        )
+        if (plan.action == PdfExportAction.BLOCK_LOCKED) {
+            localState.update { it.copy(errorMessage = plan.blockReason) }
+            return
+        }
+
         viewModelScope.launch {
             var tempClean: File? = null
             try {
-                val source = when {
-                    paranoidRaster && !isEnc -> proToolsEngine.createRasterizedExportTempCopy(File(path))
-                        .also { tempClean = it }
-                    shouldSanitizeExport -> proToolsEngine.createScrubbedExportTempCopy(
+                val source = when (plan.action) {
+                    PdfExportAction.PARANOID_RASTER -> proToolsEngine.createRasterizedExportTempCopy(
+                        inputFile = File(path),
+                        password = plan.password
+                    ).also { tempClean = it }
+                    PdfExportAction.SCRUBBED -> proToolsEngine.createScrubbedExportTempCopy(
                         inputFile = File(path),
                         stripMetadata = stripMetadata,
-                        stripScriptsAndLinks = stripActive
+                        stripScriptsAndLinks = stripActive,
+                        password = plan.password
                     ).also { tempClean = it }
-                    else -> File(path)
+                    PdfExportAction.RAW_PASSTHROUGH -> File(path)
+                    PdfExportAction.BLOCK_LOCKED -> error("Unreachable")
                 }
                 pdfEngine.exportFileToUri(source, destUri)
 
@@ -1469,10 +1533,22 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
                             state.unlockedPasswords
                         },
                         statusBannerMessage = when {
-                            removedWorkingCopy -> "Exported clean PDF and securely wiped local working copy."
-                            paranoidRaster && !isEnc -> "Exported paranoid rasterized PDF (all pages flattened to static images)."
-                            shouldSanitizeExport && stripActive -> "Exported sanitized PDF (metadata & scripts stripped, forms flattened)."
-                            shouldSanitizeExport -> "Exported clean PDF (identifying metadata stripped)."
+                            removedWorkingCopy && plan.action == PdfExportAction.PARANOID_RASTER && isEnc ->
+                                "Exported paranoid rasterized PDF (AES-256) and securely wiped local working copy."
+                            removedWorkingCopy ->
+                                "Exported clean PDF and securely wiped local working copy."
+                            plan.action == PdfExportAction.PARANOID_RASTER && isEnc ->
+                                "Exported paranoid rasterized PDF (all pages flattened & re-encrypted with AES-256)."
+                            plan.action == PdfExportAction.PARANOID_RASTER ->
+                                "Exported paranoid rasterized PDF (all pages flattened to static images)."
+                            plan.action == PdfExportAction.SCRUBBED && stripActive && isEnc ->
+                                "Exported sanitized AES-256 PDF (metadata & scripts stripped, forms flattened)."
+                            plan.action == PdfExportAction.SCRUBBED && stripActive ->
+                                "Exported sanitized PDF (metadata & scripts stripped, forms flattened)."
+                            plan.action == PdfExportAction.SCRUBBED && isEnc ->
+                                "Exported clean AES-256 PDF (identifying metadata stripped)."
+                            plan.action == PdfExportAction.SCRUBBED ->
+                                "Exported clean PDF (identifying metadata stripped)."
                             else -> "PDF saved to selected folder."
                         }
                     )
@@ -1554,6 +1630,7 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         clearSystemFlowActive()
         localState.update {
             it.copy(
+                pendingExportDocId = null,
                 pendingExportFilePath = null,
                 pendingExportIsEncrypted = false,
                 pendingExportDeleteDocId = null,
@@ -1641,30 +1718,46 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
 
     fun prepareAndSharePdf(document: DocumentEntity, onIntentReady: (Intent) -> Unit) {
         viewModelScope.launch {
-            val stripMetadata = uiState.value.privacySettings.stripMetadataOnExportDefault
-            val stripActive = uiState.value.privacySettings.stripActiveContentOnExportDefault
-            val paranoidRaster = uiState.value.privacySettings.paranoidRasterExportDefault
-            val shouldSanitizeShare = (stripMetadata || stripActive || paranoidRaster) && !document.isEncrypted
+            val settings = uiState.value.privacySettings
+            val stripMetadata = settings.stripMetadataOnExportDefault
+            val stripActive = settings.stripActiveContentOnExportDefault
+            val paranoidRaster = settings.paranoidRasterExportDefault
+            val plan = resolvePdfExportPlan(
+                isEncrypted = document.isEncrypted,
+                sessionPassword = localState.value.unlockedPasswords[document.id],
+                stripMetadata = stripMetadata,
+                stripActive = stripActive,
+                paranoidRaster = paranoidRaster,
+                actionVerb = "sharing"
+            )
+            if (plan.action == PdfExportAction.BLOCK_LOCKED) {
+                localState.update { it.copy(errorMessage = plan.blockReason) }
+                return@launch
+            }
             try {
                 val shareIntent = withContext(Dispatchers.IO) {
                     val sourceFile = File(document.filePath)
                     if (!sourceFile.exists()) {
                         throw IllegalStateException("Document file not found on device.")
                     }
-                    if (shouldSanitizeShare) {
+                    if (plan.action == PdfExportAction.PARANOID_RASTER || plan.action == PdfExportAction.SCRUBBED) {
                         val exportsDir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
                         SecureFileWiper.sweepStaleFiles(exportsDir, maxAgeMs = 12L * 60L * 60L * 1000L)
                         val cleanName = WorkspacePathGuard.sanitizeFileName(document.title, fallback = "CleanDraft_Doc")
                         val shareFile = File(exportsDir, "${cleanName}_clean_${WorkspacePathGuard.nextUniqueSuffix()}.pdf")
                         var temp: File? = null
                         try {
-                            temp = if (paranoidRaster) {
-                                proToolsEngine.createRasterizedExportTempCopy(inputFile = sourceFile)
+                            temp = if (plan.action == PdfExportAction.PARANOID_RASTER) {
+                                proToolsEngine.createRasterizedExportTempCopy(
+                                    inputFile = sourceFile,
+                                    password = plan.password
+                                )
                             } else {
                                 proToolsEngine.createScrubbedExportTempCopy(
                                     inputFile = sourceFile,
                                     stripMetadata = stripMetadata,
-                                    stripScriptsAndLinks = stripActive
+                                    stripScriptsAndLinks = stripActive,
+                                    password = plan.password
                                 )
                             }
                             temp.copyTo(shareFile, overwrite = true)
@@ -1769,7 +1862,89 @@ class CleanDraftViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    internal enum class PdfExportAction {
+        RAW_PASSTHROUGH,
+        SCRUBBED,
+        PARANOID_RASTER,
+        BLOCK_LOCKED
+    }
+
+    internal data class PdfExportPlan(
+        val action: PdfExportAction,
+        val password: String?,
+        val blockReason: String? = null
+    )
+
     companion object {
+        internal fun clearTransientStateOnPanicWipe(state: CleanDraftUiState): CleanDraftUiState =
+            state.copy(
+                activeEditor = null,
+                searchQuery = "",
+                documentFilter = DocumentFilter.ALL,
+                errorMessage = null,
+                standaloneOcrText = null,
+                mergeQueueIds = emptyList(),
+                selectedDocumentIds = emptySet(),
+                unlockedPasswords = emptyMap(),
+                pendingExportDocId = null,
+                pendingExportFilePath = null,
+                pendingExportIsEncrypted = false,
+                pendingExportDeleteDocId = null,
+                pendingExportText = null,
+                pendingBinaryExportFilePath = null,
+                showMarkdownDialog = false,
+                markdownDraftTitle = "",
+                markdownDraftContent = "",
+                pendingScanImageUris = emptyList(),
+                photoScrubInspections = emptyList(),
+                incomingChoiceImageUris = emptyList(),
+                sha256FileCheck = null,
+                lastPrivacyAudit = null,
+                lastRedactionVerification = null
+            )
+
+        internal fun resolvePdfExportPlan(
+            isEncrypted: Boolean,
+            sessionPassword: String?,
+            stripMetadata: Boolean,
+            stripActive: Boolean,
+            paranoidRaster: Boolean,
+            actionVerb: String = "exporting",
+            relockedMidFlow: Boolean = false
+        ): PdfExportPlan {
+            val cleanPassword = sessionPassword?.takeIf { it.isNotEmpty() }
+            val needsSanitization = paranoidRaster || stripMetadata || stripActive
+            if (isEncrypted && needsSanitization && cleanPassword == null) {
+                val reason = if (relockedMidFlow) {
+                    if (paranoidRaster) {
+                        "Export blocked: PDF locked before export completed. Unlock it again to export in Paranoid Rasterize mode."
+                    } else {
+                        "Export blocked: PDF locked before export completed. Unlock it again to export with Privacy Scrubbing enabled."
+                    }
+                } else {
+                    if (paranoidRaster) {
+                        "Unlock this password-protected PDF first before $actionVerb in Paranoid Rasterize mode."
+                    } else {
+                        "Unlock this password-protected PDF first before $actionVerb with Privacy Scrubbing enabled."
+                    }
+                }
+                return PdfExportPlan(
+                    action = PdfExportAction.BLOCK_LOCKED,
+                    password = null,
+                    blockReason = reason
+                )
+            }
+            val action = when {
+                paranoidRaster -> PdfExportAction.PARANOID_RASTER
+                stripMetadata || stripActive -> PdfExportAction.SCRUBBED
+                else -> PdfExportAction.RAW_PASSTHROUGH
+            }
+            return PdfExportPlan(
+                action = action,
+                password = if (isEncrypted) cleanPassword else null
+            )
+        }
+
         private fun escapeJsonString(raw: String): String = buildString(raw.length + 16) {
             append('"')
             for (ch in raw) {

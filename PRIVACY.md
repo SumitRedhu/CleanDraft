@@ -1,6 +1,6 @@
 # Privacy Policy for CleanDraft
 
-**Last updated:** December 22, 2026  
+**Last updated:** December 25, 2026  
 **Developer:** Sumit Redhu (`SumitRedhu/CleanDraft`)  
 **Application ID:** `com.sumitredhu.cleandraft`
 
@@ -19,6 +19,7 @@ All document operations—including viewing, merging, splitting, page reordering
 - **Documents, Workspace & Encrypted Transcripts:** Imported or created PDFs and signatures are stored exclusively in CleanDraft's app-private storage, and cached OCR transcripts in the local Room database are encrypted at rest with an app-bound Android Keystore AES-256-GCM key (refusing plaintext fallback if the Keystore is unavailable). Android cloud/USB auto-backup is disabled (`android:allowBackup="false"`).
 - **Decrypted Cache Hygiene:** Android's `PdfRenderer` requires an unlocked file handle to render password-protected PDFs. CleanDraft creates temporary decrypted cache copies under random filenames only during active rendering/OCR, overwrites and deletes them immediately in `finally` blocks, and wipes cache directories at startup and on vault lock (while noting that Android flash storage wear-leveling cannot guarantee hardware-level erasure if the OS kills the process mid-operation).
 - **Clipboard Hygiene:** Sensitive text copied from the OCR screen is marked sensitive and automatically cleared from the clipboard after 60 seconds (or immediately when you lock the vault), without touching clipboard content placed by other apps.
+- **Emergency Panic Wipe:** Triggering Panic Wipe in Privacy Shield (guarded by an explicit `WIPE` confirmation) clears in-memory session passwords and page caches, overwrites and deletes all workspace PDFs, legacy vault files, temp/export/scan caches, purges all Room document and signature rows, truncates SQLite WAL and runs `VACUUM`, deletes the Android Keystore transcript key, and clears the active clipboard best-effort while CleanDraft is in the foreground (on Android 10+, OS restrictions prevent apps from clearing clipboard items owned by other apps from the background; flash storage wear-leveling caveats also apply).
 - **Biometric / Vault Lock:** If enabled, biometric authentication is handled directly by the Android OS (`BiometricPrompt`); CleanDraft never accesses or stores biometric credentials.
 
 ## Permissions Used

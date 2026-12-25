@@ -6,6 +6,9 @@ on:
       - main
   pull_request:
 
+env:
+  ROBOLECTRIC_SDK: 16-robolectric-13921718-i7
+
 permissions:
   contents: read
 
@@ -55,15 +58,29 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.m2/repository/org/robolectric/android-all-instrumented
-          key: robolectric-sdk-16-robolectric-13921718-i7-${{ hashFiles('gradle/libs.versions.toml') }}
+          key: robolectric-sdk-${{ env.ROBOLECTRIC_SDK }}-${{ hashFiles('.github/scripts/prefetch-robolectric-sdk.sh') }}
           restore-keys: |
-            robolectric-sdk-16-robolectric-13921718-i7-
+            robolectric-sdk-${{ env.ROBOLECTRIC_SDK }}-
 
       - name: Prefetch Robolectric SDK 36
-        run: bash .github/scripts/prefetch-robolectric-sdk.sh 16-robolectric-13921718-i7
+        run: bash .github/scripts/prefetch-robolectric-sdk.sh "$ROBOLECTRIC_SDK"
 
       - name: Unit tests
         run: ./gradlew :app:testDebugUnitTest
+
+      - name: Verify release R8 shrink
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/ci-r8-dummy.jks
+          STORE_PASSWORD: ci-dummy-store-password
+          KEY_PASSWORD: ci-dummy-key-password
+        run: |
+          rm -f "$KEYSTORE_PATH"
+          keytool -genkeypair -keystore "$KEYSTORE_PATH" -alias upload \
+            -storepass "$STORE_PASSWORD" -keypass "$KEY_PASSWORD" \
+            -keyalg RSA -keysize 2048 -validity 1 \
+            -dname "CN=CI R8 Check,O=CleanDraft,C=US"
+          ./gradlew :app:minifyReleaseWithR8
+          rm -f "$KEYSTORE_PATH"
 
       - name: Android Lint
         run: ./gradlew :app:lintDebug
