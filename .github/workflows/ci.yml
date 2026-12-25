@@ -52,7 +52,7 @@ jobs:
         run: ./gradlew :app:assembleDebug
 
       - name: Cache Robolectric SDK jars
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.m2/repository/org/robolectric/android-all-instrumented
           key: robolectric-sdk-16-robolectric-13921718-i7-${{ hashFiles('gradle/libs.versions.toml') }}
